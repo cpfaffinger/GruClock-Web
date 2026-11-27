@@ -4,6 +4,7 @@
 import * as admin from "./admin";
 import * as auth from "./auth";
 import { handleCheckin, pruneData } from "./device";
+import { openApiSpec } from "./openapi";
 import { Env, HttpError, json } from "./util";
 
 const VERSION = "1.0.0";
@@ -27,6 +28,7 @@ function route(method: string, path: string, handler: Handler, csrf = true) {
 // open device API (no login, no CSRF: called by the clocks)
 route("POST", "/api/v1/device/checkin", (r, e) => handleCheckin(r, e), false);
 route("GET", "/api/v1/info", async () => json({ service: "gruclock-web", version: VERSION }), false);
+route("GET", "/api/openapi.json", async (_r, e) => json(openApiSpec(e.ORIGIN, VERSION)), false);
 
 // auth
 route("GET", "/api/auth/status", (r, e) => auth.status(r, e));
@@ -39,6 +41,9 @@ route("POST", "/api/auth/handover", (r, e) => auth.createHandover(r, e));
 route("GET", "/api/auth/passkeys", (r, e) => auth.listPasskeys(r, e));
 route("PATCH", "/api/auth/passkeys/:id", (r, e, id) => auth.updatePasskey(r, e, id));
 route("DELETE", "/api/auth/passkeys/:id", (r, e, id) => auth.deletePasskey(r, e, id));
+route("GET", "/api/auth/apikeys", (r, e) => auth.listApiKeys(r, e));
+route("POST", "/api/auth/apikeys", (r, e) => auth.createApiKey(r, e));
+route("DELETE", "/api/auth/apikeys/:id", (r, e, id) => auth.deleteApiKey(r, e, id));
 
 // portal
 route("GET", "/api/admin/devices", (r, e) => admin.listDevices(r, e));
@@ -48,10 +53,15 @@ route("DELETE", "/api/admin/devices/:id", (r, e, id) => admin.deleteDevice(r, e,
 route("GET", "/api/admin/devices/:id/logs", (r, e, id) => admin.deviceLogs(r, e, id));
 route("GET", "/api/admin/devices/:id/logs.txt", (r, e, id) => admin.deviceLogsText(r, e, id));
 route("GET", "/api/admin/logs", (r, e) => admin.searchLogs(r, e));
+route("GET", "/api/admin/stats", (r, e) => admin.fleetStats(r, e));
 
 /** Browser requests that change state must come from the portal itself (the session cookie is SameSite=Strict too). */
 function checkCsrf(request: Request, env: Env) {
     if (request.method === "GET" || request.method === "HEAD") {
+        return;
+    }
+    // API-key requests carry no cookie authority (see requireAccess); browsers cannot add this header cross-site
+    if (request.headers.has("Authorization")) {
         return;
     }
     const origin = request.headers.get("Origin");

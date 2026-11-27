@@ -13,6 +13,7 @@ Läuft unter **https://gruclock.ogb.net**. Jeder kann eine eigene Instanz betrei
 - **Log-Suche über alle Geräte**, z. B. nach „Reset reason“, „Exception“ oder nur Warnungen und Fehler
 - **Login nur mit Passkey** (Face ID, Touch ID, Windows Hello, Sicherheitsschlüssel). Es gibt einen Benutzer mit beliebig vielen Passkeys.
 - **Übergabe-Code mit QR-Code:** Auf einem angemeldeten Gerät einen Code erzeugen und auf dem neuen Gerät (z. B. Handy) scannen oder eingeben, um dort einen Passkey anzulegen. Der Code ist einmal gültig, 15 Minuten lang.
+- **API-Schlüssel und OpenAPI:** Unter *Zugang → API-Schlüssel* erzeugst du Schlüssel für Skripte oder einen KI-Assistenten, mit den Rechten *nur lesen* oder *lesen + ändern*. Benutzung: `Authorization: Bearer gck_…`. Die API-Beschreibung steht unter [`/api/openapi.json`](https://gruclock.ogb.net/api/openapi.json). Ein Schlüssel öffnet nur die Gerätedaten (`/api/admin/*`, z. B. `/api/admin/stats`, `/api/admin/logs?level=WARN`). Passkeys, Schlüssel und Übergabe-Codes lassen sich damit nie verwalten. Für den Betreiber gibt es zusätzlich `npm run key:create -- "Name" [--write]`.
 - **Aufräumen:** Logs und Verlauf werden nach 30 Tagen gelöscht, höchstens 5000 Log-Zeilen pro Gerät (täglicher Cron)
 
 ## Architektur
@@ -28,6 +29,7 @@ Browser ──HTTPS + Passkey──▶ Worker (/api/auth/*, /api/admin/*) + stat
 | Geräte-Endpunkt (offen), Aufräumen | `src/device.ts` |
 | Passkeys (WebAuthn), Sitzungen, Einrichtungs-/Übergabe-Codes | `src/auth.ts` |
 | Portal-API | `src/admin.ts` |
+| OpenAPI-Beschreibung | `src/openapi.ts` |
 | Datenbankschema | `migrations/` |
 | Oberfläche (ohne Build-Schritt) | `public/` |
 

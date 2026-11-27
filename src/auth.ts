@@ -66,12 +66,82 @@ export async function getSession(request: Request, env: Env): Promise<Session | 
     return row ? { hash, credentialId: row.credential_id } : null;
 }
 
+/** Passkey session only: passkeys, API keys and hand-over codes can never be managed with an API key. */
 export async function requireSession(request: Request, env: Env): Promise<Session> {
+    if (request.headers.has("Authorization")) {
+        throw new HttpError(403, "only possible when logged in with a passkey, not with an API key");
+    }
     const session = await getSession(request, env);
     if (!session) {
         throw new HttpError(401, "Anmeldung erforderlich");
     }
     return session;
+}
+
+export type Scope = "read" | "write";
+const API_KEY_RE = /^gck_[A-Za-z0-9_-]{32,64}$/;
+
+/**
+ * Data API access: a passkey session (full access) or an API key ("Authorization: Bearer gck_..."),
+ * read-only or read + write. A request that carries an API key is never authorised by a cookie.
+ */
+export async function requireAccess(request: Request, env: Env, need: Scope): Promise<void> {
+    const header = request.headers.get("Authorization");
+    if (header === null) {
+        await requireSession(request, env);
+        return;
+    }
+    const key = header.replace(/^Bearer\s+/i, "").trim();
+    if (!API_KEY_RE.test(key)) {
+        throw new HttpError(401, "invalid API key");
+    }
+    const row = await env.DB.prepare("SELECT id, scope FROM api_keys WHERE hash = ?")
+        .bind(await sha256Hex(key))
+        .first<{ id: string; scope: Scope }>();
+    if (!row) {
+        throw new HttpError(401, "invalid API key");
+    }
+    if (need === "write" && row.scope !== "write") {
+        throw new HttpError(403, "this API key is read-only");
+    }
+    await env.DB.prepare("UPDATE api_keys SET last_used = ? WHERE id = ?").bind(Date.now(), row.id).run();
+}
+
+export function newApiKey(): string {
+    return `gck_${randomId(32)}`;
+}
+
+export async function listApiKeys(request: Request, env: Env): Promise<Response> {
+    await requireSession(request, env);
+    const rows = await env.DB.prepare(
+        "SELECT id, name, prefix, scope, created_at, last_used FROM api_keys ORDER BY created_at",
+    ).all();
+    return json({ keys: rows.results });
+}
+
+export async function createApiKey(request: Request, env: Env): Promise<Response> {
+    await requireSession(request, env);
+    const body = await readJson<{ name?: unknown; scope?: unknown }>(request, MAX_BODY);
+    const name = clip(body.name, 64).trim();
+    const scope: Scope = body.scope === "write" ? "write" : "read";
+    if (!name) {
+        throw new HttpError(400, "Name fehlt");
+    }
+    const key = newApiKey();
+    const id = randomId(12);
+    await env.DB.prepare(
+        "INSERT INTO api_keys (id, name, hash, prefix, scope, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+        .bind(id, name, await sha256Hex(key), key.slice(0, 10), scope, Date.now())
+        .run();
+    // the key is shown exactly once
+    return json({ id, name, scope, key });
+}
+
+export async function deleteApiKey(request: Request, env: Env, id: string): Promise<Response> {
+    await requireSession(request, env);
+    await env.DB.prepare("DELETE FROM api_keys WHERE id = ?").bind(id).run();
+    return json({ ok: true });
 }
 
 async function createSession(env: Env, credentialId: string): Promise<string> {

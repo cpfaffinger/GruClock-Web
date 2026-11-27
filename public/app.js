@@ -454,6 +454,49 @@ async function viewSettings() {
                 h("div", { class: "row" }, copy))));
     });
 
+    // API keys
+    const keyList = h("tbody");
+    const keyMsg = h("div");
+    const newKey = h("div");
+    async function loadKeys() {
+        const { keys } = await api("/api/auth/apikeys");
+        keyList.replaceChildren(...(keys.length ? keys.map((k) => {
+            const del = h("button", { class: "small danger" }, "Widerrufen");
+            del.addEventListener("click", async () => {
+                if (!confirm(`API-Schlüssel „${k.name}“ widerrufen? Programme, die ihn benutzen, verlieren sofort den Zugang.`)) return;
+                await api(`/api/auth/apikeys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
+                loadKeys();
+            });
+            return h("tr", {},
+                h("td", {}, k.name),
+                h("td", { class: "mono small" }, `${k.prefix}…`),
+                h("td", {}, k.scope === "write" ? "lesen + ändern" : "nur lesen"),
+                h("td", { class: "small" }, fmtDate(k.created_at)),
+                h("td", { class: "small" }, k.last_used ? fmtAgo(k.last_used) : "–"),
+                h("td", {}, del));
+        }) : [h("tr", {}, h("td", { colspan: "6", class: "muted" }, "Keine API-Schlüssel."))]));
+    }
+    const keyName = h("input", { placeholder: "Name, z. B. Analyse-Skript", maxlength: "64" });
+    const keyScope = h("select", {}, h("option", { value: "read" }, "nur lesen"), h("option", { value: "write" }, "lesen + ändern"));
+    const keyForm = h("form", { class: "row" }, keyName, keyScope, h("button", { class: "primary", type: "submit" }, "Schlüssel erzeugen"));
+    keyForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        keyMsg.replaceChildren();
+        try {
+            const res = await api("/api/auth/apikeys", { method: "POST", body: { name: keyName.value, scope: keyScope.value } });
+            const copy = h("button", { class: "small" }, "Kopieren");
+            copy.addEventListener("click", () => navigator.clipboard.writeText(res.key).then(() => (copy.textContent = "kopiert")));
+            newKey.replaceChildren(h("div", { class: "card" },
+                h("p", {}, `Neuer Schlüssel „${res.name}“. Er wird nur jetzt angezeigt:`),
+                h("p", { class: "row" }, h("code", { class: "secret" }, res.key), copy),
+                h("p", { class: "muted small" }, "Benutzung: Header ", h("code", {}, "Authorization: Bearer <Schlüssel>"), ", Beschreibung der API: ", h("a", { href: "/api/openapi.json" }, "/api/openapi.json"))));
+            keyName.value = "";
+            loadKeys();
+        } catch (e) {
+            keyMsg.append(notice(e.message));
+        }
+    });
+
     setView(h("section", {},
         h("h1", {}, "Passkeys"),
         h("p", { class: "muted" }, "Es gibt einen Benutzer mit beliebig vielen Passkeys. Ein neues Gerät ohne Passkey richtest du mit einem Übergabe-Code ein."),
@@ -461,8 +504,16 @@ async function viewSettings() {
             h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Angelegt"), h("th", {}, "Zuletzt benutzt"), h("th", {}, ""))),
             list)),
         h("div", { class: "row" }, makeCode, addHere),
-        msg, handover));
+        msg, handover,
+        h("h1", { class: "spaced" }, "API-Schlüssel"),
+        h("p", { class: "muted" }, "Für Skripte und Werkzeuge (z. B. einen KI-Assistenten für Flotten-Analysen). Ein Schlüssel öffnet nur die Daten der Geräte, nie Passkeys, Schlüssel oder Übergabe-Codes. ",
+            h("a", { href: "/api/openapi.json" }, "OpenAPI-Beschreibung")),
+        h("div", { class: "table-wrap" }, h("table", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Schlüssel"), h("th", {}, "Rechte"), h("th", {}, "Angelegt"), h("th", {}, "Zuletzt benutzt"), h("th", {}, ""))),
+            keyList)),
+        keyForm, keyMsg, newKey));
     await load();
+    await loadKeys();
 }
 
 // ---------- router ----------

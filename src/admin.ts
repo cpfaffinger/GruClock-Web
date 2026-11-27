@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Portal API (login required): fleet overview, device details, configuration, logs.
 
-import { requireSession } from "./auth";
+import { requireAccess } from "./auth";
 import { clip, Env, HttpError, json, readJson, text } from "./util";
 
 const DEVICE_COLUMNS = `id, name, notes, mac, model, fw, ip, public_ip, ssid, rssi, uptime_s, free_heap, max_block,
@@ -23,7 +23,7 @@ function limitParam(url: URL, fallback: number, max: number): number {
 }
 
 export async function listDevices(request: Request, env: Env): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "read");
     const rows = await env.DB.prepare(
         `SELECT ${DEVICE_COLUMNS},
             (SELECT COUNT(*) FROM logs l WHERE l.device_id = d.id AND l.level IN ('WARN','ERROR')
@@ -36,7 +36,7 @@ export async function listDevices(request: Request, env: Env): Promise<Response>
 }
 
 export async function getDevice(request: Request, env: Env, id: string): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "read");
     const device = await env.DB.prepare(`SELECT ${DEVICE_COLUMNS}, config FROM devices WHERE id = ?`)
         .bind(id)
         .first<Record<string, unknown>>();
@@ -58,7 +58,7 @@ export async function getDevice(request: Request, env: Env, id: string): Promise
 }
 
 export async function deviceLogs(request: Request, env: Env, id: string): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "read");
     const url = new URL(request.url);
     const limit = limitParam(url, 300, 2000);
     const before = Number.parseInt(url.searchParams.get("before") ?? "", 10);
@@ -82,7 +82,7 @@ export async function deviceLogs(request: Request, env: Env, id: string): Promis
 }
 
 export async function deviceLogsText(request: Request, env: Env, id: string): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "read");
     const rows = await env.DB.prepare(
         "SELECT received_at, boot_id, line FROM logs WHERE device_id = ? ORDER BY id ASC",
     )
@@ -97,7 +97,7 @@ export async function deviceLogsText(request: Request, env: Env, id: string): Pr
 }
 
 export async function searchLogs(request: Request, env: Env): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "read");
     const url = new URL(request.url);
     const q = clip(url.searchParams.get("q") ?? "", 100);
     const level = clip(url.searchParams.get("level") ?? "", 10).toUpperCase();
@@ -129,7 +129,7 @@ export async function searchLogs(request: Request, env: Env): Promise<Response> 
 }
 
 export async function updateDevice(request: Request, env: Env, id: string): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "write");
     const body = await readJson<{ name?: unknown; notes?: unknown }>(request, 8 * 1024);
     const result = await env.DB.prepare(
         "UPDATE devices SET name = COALESCE(?, name), notes = COALESCE(?, notes) WHERE id = ?",
@@ -147,11 +147,39 @@ export async function updateDevice(request: Request, env: Env, id: string): Prom
 }
 
 export async function deleteDevice(request: Request, env: Env, id: string): Promise<Response> {
-    await requireSession(request, env);
+    await requireAccess(request, env, "write");
     await env.DB.batch([
         env.DB.prepare("DELETE FROM logs WHERE device_id = ?").bind(id),
         env.DB.prepare("DELETE FROM checkins WHERE device_id = ?").bind(id),
         env.DB.prepare("DELETE FROM devices WHERE id = ?").bind(id),
     ]);
     return json({ ok: true });
+}
+
+export async function fleetStats(request: Request, env: Env): Promise<Response> {
+    await requireAccess(request, env, "read");
+    const now = Date.now();
+    const day = 86400 * 1000;
+    const [totals, firmware, resets, levels] = await env.DB.batch([
+        env.DB.prepare(
+            `SELECT COUNT(*) AS devices,
+                    COALESCE(SUM(CASE WHEN last_seen > ?1 - interval_s * 2500 THEN 1 ELSE 0 END), 0) AS online,
+                    MIN(free_heap) AS min_free_heap, AVG(free_heap) AS avg_free_heap, MIN(rssi) AS min_rssi
+             FROM devices`,
+        ).bind(now),
+        env.DB.prepare("SELECT fw, COUNT(*) AS devices FROM devices GROUP BY fw ORDER BY devices DESC"),
+        env.DB.prepare(
+            "SELECT reset_reason, COUNT(*) AS devices FROM devices GROUP BY reset_reason ORDER BY devices DESC",
+        ),
+        env.DB.prepare("SELECT level, COUNT(*) AS lines FROM logs WHERE received_at > ? GROUP BY level").bind(
+            now - day,
+        ),
+    ]);
+    return json({
+        now,
+        totals: totals.results[0] ?? {},
+        firmware: firmware.results,
+        reset_reasons: resets.results,
+        log_levels_24h: levels.results,
+    });
 }
