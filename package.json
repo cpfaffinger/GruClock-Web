@@ -1,0 +1,31 @@
+{
+  "name": "gruclock-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Open call-home portal for GruClock devices (Cloudflare Worker + D1, passkey login)",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "db:migrate": "wrangler d1 migrations apply gruclock --remote",
+    "deploy": "wrangler d1 migrations apply gruclock --remote && wrangler deploy",
+    "token:bootstrap": "node scripts/bootstrap-token.mjs"
+  },
+  "allowScripts": {
+    "esbuild": true,
+    "workerd": true
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.1.0",
+    "qrcode-generator": "^2.0.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261127.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.168.0"
+  }
+}

@@ -1,0 +1,42 @@
+name = "gruclock-web"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+
+# Your own instance: change the host name here (and RP_ID / ORIGIN below)
+routes = [{ pattern = "gruclock.ogb.net", custom_domain = true }]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+# the worker runs first for every request: it redirects HTTP to HTTPS before any page is served
+run_worker_first = true
+not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "gruclock"
+database_id = "27f07c2a-1d48-4e63-bc43-d156c46f7406"
+migrations_dir = "migrations"
+
+[vars]
+RP_ID = "gruclock.ogb.net"
+ORIGIN = "https://gruclock.ogb.net"
+RP_NAME = "GruClock Fleet"
+# check-in interval the devices are told to use (seconds)
+CHECKIN_INTERVAL_S = "300"
+# interval while log lines are waiting to be sent (seconds)
+LOG_INTERVAL_S = "60"
+# retention
+LOG_RETENTION_DAYS = "30"
+LOG_MAX_LINES_PER_DEVICE = "5000"
+CHECKIN_RETENTION_DAYS = "30"
+# protection of the open device endpoint
+MAX_DEVICES = "500"
+
+[triggers]
+crons = ["17 3 * * *"]
+
+[observability]
+enabled = true

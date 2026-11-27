@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GruClock-Web portal UI (no build step, no external dependencies)
+
+const app = document.getElementById("app");
+const nav = document.getElementById("nav");
+let refreshTimer = null;
+
+// ---------- helpers ----------
+
+function h(tag, attrs = {}, ...children) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "class") el.className = v;
+        else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+        else if (k === "text") el.textContent = v;
+        else el.setAttribute(k, v === true ? "" : v);
+    }
+    for (const c of children.flat()) {
+        if (c === null || c === undefined || c === false) continue;
+        el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return el;
+}
+
+async function api(path, { method = "GET", body } = {}) {
+    const res = await fetch(path, {
+        method,
+        headers: { "X-GruClock": "1", ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        credentials: "same-origin",
+    });
+    let data = null;
+    try {
+        data = await res.json();
+    } catch {
+        data = null;
+    }
+    if (!res.ok) {
+        const err = new Error((data && data.error) || `HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+    }
+    return data;
+}
+
+const b64urlToBuf = (s) => {
+    const b64 = s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4);
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64url = (buf) =>
+    btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+function fmtAgo(ms) {
+    if (!ms) return "nie";
+    const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (s < 60) return `vor ${s} s`;
+    if (s < 3600) return `vor ${Math.round(s / 60)} min`;
+    if (s < 86400) return `vor ${Math.round(s / 3600)} h`;
+    return `vor ${Math.round(s / 86400)} d`;
+}
+const fmtDate = (ms) => (ms ? new Date(ms).toLocaleString("de-AT") : "–");
+function fmtUptime(s) {
+    if (s === null || s === undefined) return "–";
+    const d = Math.floor(s / 86400), hh = Math.floor((s % 86400) / 3600), mm = Math.floor((s % 3600) / 60);
+    return d > 0 ? `${d} d ${hh} h` : hh > 0 ? `${hh} h ${mm} min` : `${mm} min`;
+}
+const fmtBytes = (n) => (n === null || n === undefined ? "–" : `${(n / 1024).toFixed(1)} KB`);
+
+function online(device) {
+    const grace = Math.max(device.interval_s || 300, 60) * 2.5 * 1000;
+    return Date.now() - device.last_seen < grace;
+}
+
+function notice(msg, kind = "error") {
+    return h("p", { class: `notice ${kind}`, role: kind === "error" ? "alert" : "status" }, msg);
+}
+
+function setView(...nodes) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+    app.replaceChildren(...nodes);
+}
+
+// ---------- WebAuthn ----------
+
+async function createPasskey(options) {
+    const publicKey = {
+        ...options,
+        challenge: b64urlToBuf(options.challenge),
+        user: { ...options.user, id: b64urlToBuf(options.user.id) },
+        excludeCredentials: (options.excludeCredentials || []).map((c) => ({ ...c, id: b64urlToBuf(c.id) })),
+    };
+    const cred = await navigator.credentials.create({ publicKey });
+    const r = cred.response;
+    return {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        clientExtensionResults: cred.getClientExtensionResults(),
+        authenticatorAttachment: cred.authenticatorAttachment ?? undefined,
+        response: {
+            clientDataJSON: bufToB64url(r.clientDataJSON),
+            attestationObject: bufToB64url(r.attestationObject),
+            transports: typeof r.getTransports === "function" ? r.getTransports() : [],
+        },
+    };
+}
+
+async function getPasskey(options) {
+    const publicKey = {
+        ...options,
+        challenge: b64urlToBuf(options.challenge),
+        allowCredentials: (options.allowCredentials || []).map((c) => ({ ...c, id: b64urlToBuf(c.id) })),
+    };
+    const cred = await navigator.credentials.get({ publicKey });
+    const r = cred.response;
+    return {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        clientExtensionResults: cred.getClientExtensionResults(),
+        authenticatorAttachment: cred.authenticatorAttachment ?? undefined,
+        response: {
+            clientDataJSON: bufToB64url(r.clientDataJSON),
+            authenticatorData: bufToB64url(r.authenticatorData),
+            signature: bufToB64url(r.signature),
+            userHandle: r.userHandle ? bufToB64url(r.userHandle) : undefined,
+        },
+    };
+}
+
+function defaultPasskeyName() {
+    const ua = navigator.userAgent;
+    const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+        : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "Gerät";
+    return `${os} (${new Date().toLocaleDateString("de-AT")})`;
+}
+
+async function registerPasskey(token, name) {
+    const { challengeId, options } = await api("/api/auth/register/options", { method: "POST", body: { token } });
+    const response = await createPasskey(options);
+    await api("/api/auth/register/verify", { method: "POST", body: { challengeId, response, name } });
+}
+
+// ---------- views: login / enroll ----------
+
+function viewLogin(status, message) {
+    nav.hidden = true;
+    const msg = h("div");
+    if (message) msg.append(message);
+    const btn = h("button", { class: "primary big" }, "Mit Passkey anmelden");
+    btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        msg.replaceChildren();
+        try {
+            const { challengeId, options } = await api("/api/auth/login/options", { method: "POST", body: {} });
+            const response = await getPasskey(options);
+            await api("/api/auth/login/verify", { method: "POST", body: { challengeId, response } });
+            location.hash = "#/";
+            route();
+        } catch (e) {
+            msg.append(notice(e.name === "NotAllowedError" ? "Anmeldung abgebrochen." : e.message));
+        } finally {
+            btn.disabled = false;
+        }
+    });
+    setView(
+        h("section", { class: "card narrow" },
+            h("h1", {}, "Anmelden"),
+            status.passkeys === 0
+                ? h("p", {}, "Noch kein Passkey eingerichtet. Richte zuerst einen mit dem Token aus der Installation ein.")
+                : h("p", { class: "muted" }, "Die Anmeldung erfolgt nur mit einem Passkey (Face ID, Touch ID, Windows Hello, Sicherheitsschlüssel)."),
+            status.passkeys > 0 ? btn : null,
+            msg,
+            h("hr"),
+            h("p", { class: "muted" }, "Neues Gerät ohne Passkey? Mit einem Einrichtungs- oder Übergabe-Code einen Passkey anlegen:"),
+            h("a", { class: "button", href: "#enroll" }, "Passkey mit Code einrichten"),
+        ),
+    );
+}
+
+function viewEnroll(prefill) {
+    nav.hidden = true;
+    const token = h("input", { id: "token", autocomplete: "one-time-code", placeholder: "XXXX-XXXX-…", value: prefill || "", spellcheck: "false" });
+    const name = h("input", { id: "pkname", value: defaultPasskeyName(), maxlength: "64" });
+    const msg = h("div");
+    const btn = h("button", { class: "primary big", type: "submit" }, "Passkey anlegen");
+    const form = h("form", { class: "stack" },
+        h("label", { for: "token" }, "Einrichtungs- oder Übergabe-Code"), token,
+        h("label", { for: "pkname" }, "Name dieses Passkeys"), name,
+        btn, msg);
+    form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        btn.disabled = true;
+        msg.replaceChildren();
+        try {
+            await registerPasskey(token.value.trim(), name.value.trim());
+            history.replaceState(null, "", "/#/");
+            route();
+        } catch (e) {
+            msg.append(notice(e.name === "NotAllowedError" ? "Vorgang abgebrochen." : e.message));
+        } finally {
+            btn.disabled = false;
+        }
+    });
+    setView(h("section", { class: "card narrow" },
+        h("h1", {}, "Passkey einrichten"),
+        h("p", { class: "muted" }, "Der Code gilt genau einmal. Danach meldest du dich auf diesem Gerät mit dem Passkey an."),
+        form,
+        h("p", {}, h("a", { href: "#/" }, "Zurück zur Anmeldung"))));
+    if (!prefill) token.focus();
+}
+
+// ---------- views: fleet ----------
+
+async function viewDevices() {
+    const table = h("tbody");
+    const summary = h("p", { class: "muted" });
+    const wrap = h("section", {},
+        h("div", { class: "row between" }, h("h1", {}, "Geräte"), summary),
+        h("div", { class: "table-wrap" },
+            h("table", { class: "devices" },
+                h("thead", {}, h("tr", {},
+                    h("th", {}, ""), h("th", {}, "Gerät"), h("th", {}, "Firmware"), h("th", {}, "IP"),
+                    h("th", {}, "WLAN"), h("th", {}, "Uptime"), h("th", {}, "Heap"), h("th", {}, "Warn 24 h"),
+                    h("th", {}, "Zuletzt"))),
+                table)));
+    setView(wrap);
+
+    async function load() {
+        const { devices } = await api("/api/admin/devices");
+        const up = devices.filter(online).length;
+        summary.textContent = `${devices.length} Geräte · ${up} online`;
+        if (devices.length === 0) {
+            table.replaceChildren(h("tr", {}, h("td", { colspan: "9", class: "muted" },
+                "Noch keine Uhr hat sich gemeldet. Trage auf der Uhr unter „Call-Home“ diese Adresse ein: ",
+                h("code", {}, `${location.origin}`))));
+            return;
+        }
+        table.replaceChildren(...devices.map((d) => h("tr", { class: "click", onclick: () => (location.hash = `#/device/${d.id}`) },
+            h("td", {}, h("span", { class: `dot ${online(d) ? "on" : "off"}`, title: online(d) ? "online" : "offline" })),
+            h("td", {}, h("a", { href: `#/device/${d.id}` }, d.name || d.id), d.name ? h("div", { class: "muted small" }, d.id) : null),
+            h("td", { class: "mono small" }, d.fw || "–"),
+            h("td", { class: "mono small" }, d.ip || "–", h("div", { class: "muted small" }, d.public_ip || "")),
+            h("td", {}, d.ssid || "–", d.rssi !== null ? h("span", { class: "muted small" }, ` ${d.rssi} dBm`) : null),
+            h("td", {}, fmtUptime(d.uptime_s)),
+            h("td", {}, fmtBytes(d.free_heap)),
+            h("td", {}, d.warnings_24h > 0 ? h("span", { class: "badge warn" }, d.warnings_24h) : "0"),
+            h("td", { title: fmtDate(d.last_seen) }, fmtAgo(d.last_seen)),
+        )));
+    }
+    await load();
+    refreshTimer = setInterval(() => load().catch(() => {}), 15000);
+}
+
+function sparkline(points, key, label, fmt) {
+    const values = points.map((p) => p[key]).filter((v) => typeof v === "number");
+    if (values.length < 2) return h("div", { class: "spark muted small" }, `${label}: zu wenig Daten`);
+    const min = Math.min(...values), max = Math.max(...values);
+    const w = 300, hgt = 48, span = max - min || 1;
+    const d = values.map((v, i) => `${i === 0 ? "M" : "L"}${((i / (values.length - 1)) * w).toFixed(1)},${(hgt - ((v - min) / span) * (hgt - 4) - 2).toFixed(1)}`).join(" ");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("class", "spark-svg");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+    return h("div", { class: "spark" }, h("div", { class: "small" }, h("strong", {}, label), h("span", { class: "muted" }, ` ${fmt(min)} – ${fmt(max)} (48 h)`)), svg);
+}
+
+async function viewDevice(id) {
+    const data = await api(`/api/admin/devices/${encodeURIComponent(id)}`);
+    const d = data.device;
+    const name = h("input", { value: d.name || "", placeholder: d.id, maxlength: "64" });
+    const notes = h("textarea", { rows: "2", maxlength: "2000", placeholder: "Notizen (Standort, Besitzer …)" }, d.notes || "");
+    const saveMsg = h("span", { class: "muted small" });
+    const save = h("button", {}, "Speichern");
+    save.addEventListener("click", async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(id)}`, { method: "PATCH", body: { name: name.value, notes: notes.value } });
+        saveMsg.textContent = "gespeichert";
+    });
+    const del = h("button", { class: "danger" }, "Gerät entfernen");
+    del.addEventListener("click", async () => {
+        if (!confirm(`${d.name || d.id} mit allen Logs entfernen? Meldet sich die Uhr wieder, wird sie neu angelegt.`)) return;
+        await api(`/api/admin/devices/${encodeURIComponent(id)}`, { method: "DELETE" });
+        location.hash = "#/";
+    });
+
+    const kv = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+    const logBox = h("pre", { class: "logs" });
+    const follow = h("input", { type: "checkbox", id: "follow", checked: true });
+    let lastId = 0;
+    let firstId = null;
+    const older = h("button", { class: "small" }, "Ältere laden");
+
+    function renderLines(rows, prepend) {
+        const frag = document.createDocumentFragment();
+        for (const r of rows) {
+            const cls = r.level === "ERROR" ? "lv-error" : r.level === "WARN" ? "lv-warn" : "";
+            frag.append(h("div", { class: cls, title: `empfangen ${fmtDate(r.received_at)} · Boot ${r.boot_id} · #${r.seq}` }, r.line));
+        }
+        if (prepend) logBox.prepend(frag); else logBox.append(frag);
+    }
+    async function loadLogs() {
+        const res = await api(`/api/admin/devices/${encodeURIComponent(id)}/logs?${lastId ? `after=${lastId}` : "limit=300"}`);
+        if (res.logs.length === 0) return;
+        if (firstId === null) firstId = res.logs[0].id;
+        lastId = res.logs[res.logs.length - 1].id;
+        const atBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 30;
+        renderLines(res.logs, false);
+        if (follow.checked && atBottom) logBox.scrollTop = logBox.scrollHeight;
+    }
+    older.addEventListener("click", async () => {
+        if (firstId === null) return;
+        const res = await api(`/api/admin/devices/${encodeURIComponent(id)}/logs?before=${firstId}&limit=300`);
+        if (res.logs.length === 0) { older.disabled = true; return; }
+        firstId = res.logs[0].id;
+        const prevHeight = logBox.scrollHeight;
+        renderLines(res.logs, true);
+        logBox.scrollTop += logBox.scrollHeight - prevHeight;
+    });
+
+    setView(h("section", {},
+        h("p", {}, h("a", { href: "#/" }, "← Geräte")),
+        h("div", { class: "row between" },
+            h("h1", {}, h("span", { class: `dot ${online(d) ? "on" : "off"}` }), " ", d.name || d.id),
+            h("span", { class: "muted" }, `zuletzt ${fmtAgo(d.last_seen)}`)),
+        h("div", { class: "grid" },
+            h("div", { class: "card" },
+                h("h2", {}, "Status"),
+                h("dl", { class: "kv" },
+                    kv("ID", h("code", {}, d.id)), kv("MAC", d.mac || "–"), kv("Modell", d.model || "–"),
+                    kv("Firmware", h("code", {}, d.fw || "–")), kv("IP (lokal)", d.ip || "–"),
+                    kv("IP (öffentlich)", d.public_ip || "–"), kv("WLAN", `${d.ssid || "–"}${d.rssi !== null ? ` (${d.rssi} dBm)` : ""}`),
+                    kv("Uptime", fmtUptime(d.uptime_s)), kv("Heap frei", `${fmtBytes(d.free_heap)} (größter Block ${fmtBytes(d.max_block)})`),
+                    kv("Letzter Neustart", `${d.reset_reason || "–"} · ${fmtDate(d.boot_seen)}`),
+                    kv("Uhrzeit gültig", d.time_valid ? "ja" : "nein"),
+                    kv("Erstmals gesehen", fmtDate(d.first_seen)), kv("Meldungen", String(d.checkins)))),
+            h("div", { class: "card" },
+                h("h2", {}, "Verlauf"),
+                sparkline(data.history, "free_heap", "Heap frei", fmtBytes),
+                sparkline(data.history, "rssi", "WLAN-Signal", (v) => `${v} dBm`),
+                sparkline(data.history, "uptime_s", "Uptime", fmtUptime),
+                h("h2", {}, "Name & Notizen"),
+                h("div", { class: "stack" }, name, notes, h("div", { class: "row" }, save, saveMsg)))),
+        h("div", { class: "card" },
+            h("div", { class: "row between" }, h("h2", {}, "Konfiguration"), h("span", { class: "muted small" }, "ohne Passwörter / Token")),
+            h("pre", { class: "config" }, JSON.stringify(d.config, null, 2))),
+        h("div", { class: "card" },
+            h("div", { class: "row between" },
+                h("h2", {}, "Log"),
+                h("div", { class: "row" },
+                    older,
+                    h("label", { class: "small" }, follow, " mitlaufen"),
+                    h("a", { class: "button small", href: `/api/admin/devices/${encodeURIComponent(id)}/logs.txt` }, "Als Text herunterladen"))),
+            logBox),
+        h("div", { class: "row" }, del),
+    ));
+    await loadLogs();
+    logBox.scrollTop = logBox.scrollHeight;
+    refreshTimer = setInterval(() => loadLogs().catch(() => {}), 10000);
+}
+
+// ---------- views: fleet logs ----------
+
+async function viewLogs() {
+    const params = new URLSearchParams(location.hash.split("?")[1] || "");
+    const q = h("input", { placeholder: "Suchtext, z. B. „Reset reason“ oder „Exception“", value: params.get("q") || "" });
+    const level = h("select", {},
+        h("option", { value: "" }, "alle Stufen"),
+        h("option", { value: "WARN" }, "Warnung + Fehler"),
+        h("option", { value: "ERROR" }, "nur Fehler"));
+    level.value = params.get("level") || "";
+    const out = h("tbody");
+    const form = h("form", { class: "row" }, q, level, h("button", { class: "primary", type: "submit" }, "Suchen"));
+    async function run() {
+        const qs = new URLSearchParams({ q: q.value, level: level.value, limit: "500" });
+        const res = await api(`/api/admin/logs?${qs}`);
+        out.replaceChildren(...(res.logs.length ? res.logs.map((r) => h("tr", {},
+            h("td", { class: "small nowrap" }, fmtDate(r.received_at)),
+            h("td", { class: "small" }, h("a", { href: `#/device/${r.device_id}` }, r.device_name || r.device_id)),
+            h("td", { class: `mono small ${r.level === "ERROR" ? "lv-error" : r.level === "WARN" ? "lv-warn" : ""}` }, r.line),
+        )) : [h("tr", {}, h("td", { colspan: "3", class: "muted" }, "Keine Treffer."))]));
+    }
+    form.addEventListener("submit", (ev) => { ev.preventDefault(); run(); });
+    setView(h("section", {},
+        h("h1", {}, "Logs aller Geräte"),
+        form,
+        h("div", { class: "table-wrap" }, h("table", { class: "loglist" },
+            h("thead", {}, h("tr", {}, h("th", {}, "Empfangen"), h("th", {}, "Gerät"), h("th", {}, "Zeile"))), out))));
+    await run();
+}
+
+// ---------- views: passkeys ----------
+
+async function viewSettings() {
+    const list = h("tbody");
+    const msg = h("div");
+    const handover = h("div");
+
+    async function load() {
+        const { passkeys } = await api("/api/auth/passkeys");
+        list.replaceChildren(...passkeys.map((p) => {
+            const rename = h("button", { class: "small" }, "Umbenennen");
+            rename.addEventListener("click", async () => {
+                const name = prompt("Neuer Name", p.name);
+                if (!name) return;
+                await api(`/api/auth/passkeys/${encodeURIComponent(p.id)}`, { method: "PATCH", body: { name } });
+                load();
+            });
+            const del = h("button", { class: "small danger", disabled: passkeys.length <= 1 }, "Löschen");
+            del.addEventListener("click", async () => {
+                if (!confirm(`Passkey „${p.name}“ löschen?`)) return;
+                try {
+                    await api(`/api/auth/passkeys/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+                    if (p.current) { location.reload(); return; }
+                    load();
+                } catch (e) { msg.replaceChildren(notice(e.message)); }
+            });
+            return h("tr", {},
+                h("td", {}, p.name, p.current ? h("span", { class: "badge" }, "diese Sitzung") : null),
+                h("td", { class: "small" }, fmtDate(p.created_at)),
+                h("td", { class: "small" }, p.last_used ? fmtAgo(p.last_used) : "–"),
+                h("td", { class: "row" }, rename, del));
+        }));
+    }
+
+    const addHere = h("button", {}, "Weiteren Passkey auf diesem Gerät");
+    addHere.addEventListener("click", async () => {
+        msg.replaceChildren();
+        try {
+            await registerPasskey(undefined, defaultPasskeyName());
+            msg.append(notice("Passkey hinzugefügt.", "ok"));
+            load();
+        } catch (e) {
+            msg.append(notice(e.name === "NotAllowedError" ? "Vorgang abgebrochen." : e.message));
+        }
+    });
+
+    const makeCode = h("button", { class: "primary" }, "Übergabe-Code für ein neues Gerät");
+    makeCode.addEventListener("click", async () => {
+        const res = await api("/api/auth/handover", { method: "POST", body: {} });
+        const img = h("img", { class: "qr", alt: "QR-Code mit dem Einrichtungslink", src: `data:image/svg+xml;base64,${btoa(res.qr_svg)}` });
+        const copy = h("button", { class: "small" }, "Link kopieren");
+        copy.addEventListener("click", () => navigator.clipboard.writeText(res.url).then(() => (copy.textContent = "kopiert")));
+        handover.replaceChildren(h("div", { class: "card handover" },
+            img,
+            h("div", { class: "stack" },
+                h("p", {}, "Auf dem neuen Gerät (z. B. Handy) den QR-Code scannen oder ", h("code", {}, `${location.origin}/#enroll`), " öffnen und diesen Code eingeben:"),
+                h("p", { class: "code" }, res.token),
+                h("p", { class: "muted small" }, `Einmal gültig, bis ${new Date(res.expires_at).toLocaleTimeString("de-AT")}.`),
+                h("div", { class: "row" }, copy))));
+    });
+
+    setView(h("section", {},
+        h("h1", {}, "Passkeys"),
+        h("p", { class: "muted" }, "Es gibt einen Benutzer mit beliebig vielen Passkeys. Ein neues Gerät ohne Passkey richtest du mit einem Übergabe-Code ein."),
+        h("div", { class: "table-wrap" }, h("table", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Angelegt"), h("th", {}, "Zuletzt benutzt"), h("th", {}, ""))),
+            list)),
+        h("div", { class: "row" }, makeCode, addHere),
+        msg, handover));
+    await load();
+}
+
+// ---------- router ----------
+
+async function route() {
+    const hash = location.hash || "#/";
+    try {
+        if (hash.startsWith("#enroll")) {
+            const token = decodeURIComponent(hash.split("=")[1] || "");
+            viewEnroll(token);
+            return;
+        }
+        const status = await api("/api/auth/status");
+        if (!status.loggedIn) {
+            viewLogin(status);
+            return;
+        }
+        nav.hidden = false;
+        for (const a of nav.querySelectorAll("a")) {
+            a.classList.toggle("active", a.getAttribute("href") === hash.split("?")[0] || (a.getAttribute("href") === "#/" && hash.startsWith("#/device")));
+        }
+        const m = /^#\/device\/([A-Za-z0-9_-]+)/.exec(hash);
+        if (m) await viewDevice(m[1]);
+        else if (hash.startsWith("#/logs")) await viewLogs();
+        else if (hash.startsWith("#/settings")) await viewSettings();
+        else await viewDevices();
+    } catch (e) {
+        if (e.status === 401) {
+            viewLogin({ passkeys: 1 }, notice("Sitzung abgelaufen, bitte neu anmelden."));
+            return;
+        }
+        setView(notice(e.message));
+    }
+}
+
+document.getElementById("logout").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST", body: {} });
+    location.hash = "#/";
+    route();
+});
+window.addEventListener("hashchange", route);
+route();

@@ -1,0 +1,3 @@
+# copy to .dev.vars for local development (npm run dev)
+RP_ID=localhost
+ORIGIN=http://localhost:8787
