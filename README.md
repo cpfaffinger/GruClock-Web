@@ -14,7 +14,8 @@ Läuft unter **https://gruclock.ogb.net**. Jeder kann eine eigene Instanz betrei
 - **Login nur mit Passkey** (Face ID, Touch ID, Windows Hello, Sicherheitsschlüssel). Es gibt einen Benutzer mit beliebig vielen Passkeys.
 - **Übergabe-Code mit QR-Code:** Auf einem angemeldeten Gerät einen Code erzeugen und auf dem neuen Gerät (z. B. Handy) scannen oder eingeben, um dort einen Passkey anzulegen. Der Code ist einmal gültig, 15 Minuten lang.
 - **API-Schlüssel und OpenAPI:** Unter *Zugang → API-Schlüssel* erzeugst du Schlüssel für Skripte oder einen KI-Assistenten, mit den Rechten *nur lesen* oder *lesen + ändern*. Benutzung: `Authorization: Bearer gck_…`. Die API-Beschreibung steht unter [`/api/openapi.json`](https://gruclock.ogb.net/api/openapi.json). Ein Schlüssel öffnet nur die Gerätedaten (`/api/admin/*`, z. B. `/api/admin/stats`, `/api/admin/logs?level=WARN`). Passkeys, Schlüssel und Übergabe-Codes lassen sich damit nie verwalten. Für den Betreiber gibt es zusätzlich `npm run key:create -- "Name" [--write]`.
-- **Aufräumen:** Logs und Verlauf werden nach 30 Tagen gelöscht, höchstens 5000 Log-Zeilen pro Gerät (täglicher Cron)
+- **Aufräumen nach Schwere:** Logs mit nur INFO-Zeilen werden nach 7 Tagen gelöscht, mit Warnungen nach 30, mit Fehlern nach 90 Tagen (täglicher Cron, Werte in `wrangler.toml`)
+- **Sparsam:** läuft im kostenlosen Plan von Cloudflare Workers und D1 (siehe [Last](#last))
 
 ## Architektur
 
@@ -38,11 +39,26 @@ Browser ──HTTPS + Passkey──▶ Worker (/api/auth/*, /api/admin/*) + stat
 `POST /api/v1/device/checkin` ist **offen**, damit sich jede Uhr ohne Einrichtung melden kann:
 
 - Die Uhr schickt ihre ID (`gc-` + Chip-ID) und einen zufälligen Geräteschlüssel. Das Portal bindet den Schlüssel bei der ersten Meldung an die ID (*trust on first use*). Danach werden andere Schlüssel für dieselbe ID abgelehnt. Wird das Gerät im Portal gelöscht, meldet sich die Uhr neu an.
-- Die Log-Zeilen tragen Boot-ID und Sequenznummer. Doppelt gesendete Zeilen werden ignoriert.
+- Die Log-Zeilen tragen Boot-ID und Sequenznummer. Doppelt gesendete Zeilen werden ignoriert. Die Zeilen einer Meldung werden zusammen als eine Datenbankzeile gespeichert.
 - Schutz: höchstens eine Meldung alle 5 s pro Gerät, 32 KB pro Anfrage, 100 Log-Zeilen pro Meldung, `MAX_DEVICES` Geräte. Felder, die nach Passwort, Token oder Schlüssel aussehen, werden in der Konfiguration zusätzlich maskiert.
 - **HTTP statt HTTPS** nur für diesen Endpunkt: Auf dem ESP8266 passt eine TLS-Bibliothek nicht neben ein OTA-Update. Die Uhr sendet keine Passwörter. Alles andere (Portal, Passkeys, Sitzungs-Cookie) wird auf HTTPS umgeleitet und ist mit HSTS geschützt.
 
 > Für die HTTP-Meldungen darf in der Cloudflare-Zone **„Always Use HTTPS“** nicht aktiv sein (die Umleitung auf HTTPS übernimmt der Worker für alle anderen Pfade).
+
+## Last
+
+Das Portal ist für den kostenlosen Plan gebaut (Stand 2026: 100.000 Worker-Anfragen, 100.000 geschriebene und 5 Mio. gelesene D1-Zeilen pro Tag):
+
+| | pro Meldung | 5 Uhren pro Tag |
+|---|---|---|
+| Worker-Anfragen | 1 | ca. 500 |
+| D1 gelesen | 1 Zeile (das Gerät) | ca. 500 |
+| D1 geschrieben | 1 Zeile, mit Log-Zeilen 3 (Gerät, Log-Block, Index) | ca. 600 |
+
+- Die Uhren melden sich alle 15 Minuten (`CHECKIN_INTERVAL_S`). INFO-Zeilen warten auf diese Meldung, nur Warnungen und Fehler werden nach einer Minute geschickt (`LOG_INTERVAL_S`).
+- Der Verlauf für die Diagramme steckt als kurzes JSON in der Gerätezeile, die Warnungen der letzten 24 h als Zähler. Die Geräteliste liest so nur eine Zeile pro Gerät.
+- Die Oberfläche aktualisiert sich nur, solange der Tab sichtbar ist.
+- `GET /api/admin/stats` zeigt `expected_checkins_per_day`. Die tatsächliche Nutzung steht im Cloudflare-Dashboard bzw. in `npx wrangler d1 info gruclock`.
 
 ## Eigene Instanz
 

@@ -33,13 +33,17 @@ const device = {
         last_seen: { type: "integer", description: "unix ms" },
         boot_seen: { type: "integer", description: "unix ms of the first check-in of the current boot" },
         checkins: { type: "integer" },
+        last_warning: { type: "integer", description: "unix ms of the last WARN/ERROR line, 0 = none" },
     },
 };
 
 const logLine = {
     type: "object",
     properties: {
-        id: { type: "integer", description: "cursor for paging" },
+        id: {
+            type: "integer",
+            description: "cursor for paging: id of the stored chunk (the lines of one check-in share it)",
+        },
         device_id: { type: "string" },
         boot_id: { type: "string" },
         seq: { type: "integer", description: "sequence number within the boot" },
@@ -73,7 +77,9 @@ export function openApiSpec(origin: string, version: string) {
         paths: {
             "/api/admin/stats": {
                 get: {
-                    summary: "Fleet summary: device count, online, firmware versions, reset reasons, log levels 24 h",
+                    summary:
+                        "Fleet summary: device count, online, warnings 24 h, expected check-ins per day, firmware " +
+                        "versions, reset reasons, log chunks of the last 24 h by their highest level",
                     responses: { "200": { description: "Summary" }, "401": errorResponse },
                 },
             },
@@ -134,7 +140,12 @@ export function openApiSpec(origin: string, version: string) {
                 get: {
                     summary: "Log lines of a device (newest page by default, oldest first within the page)",
                     parameters: [
-                        { name: "limit", in: "query", schema: { type: "integer", default: 300, maximum: 2000 } },
+                        {
+                            name: "limit",
+                            in: "query",
+                            schema: { type: "integer", default: 300, maximum: 500 },
+                            description: "number of chunks (check-ins with log lines), each with one or more lines",
+                        },
                         { name: "before", in: "query", schema: { type: "integer" }, description: "older lines than this id" },
                         { name: "after", in: "query", schema: { type: "integer" }, description: "newer lines than this id (follow)" },
                     ],

@@ -9,9 +9,12 @@ export interface Env {
     RP_NAME: string;
     CHECKIN_INTERVAL_S: string;
     LOG_INTERVAL_S: string;
-    LOG_RETENTION_DAYS: string;
-    LOG_MAX_LINES_PER_DEVICE: string;
-    CHECKIN_RETENTION_DAYS: string;
+    LOG_RETENTION_INFO_DAYS: string;
+    LOG_RETENTION_WARN_DAYS: string;
+    LOG_RETENTION_ERROR_DAYS: string;
+    LOG_MAX_CHUNKS_PER_DEVICE: string;
+    HISTORY_STEP_S: string;
+    HISTORY_HOURS: string;
     MAX_DEVICES: string;
 }
 

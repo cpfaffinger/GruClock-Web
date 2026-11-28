@@ -82,6 +82,13 @@ function setView(...nodes) {
     app.replaceChildren(...nodes);
 }
 
+// Auto refresh only while the tab is visible: every request costs D1 reads (free plan).
+function autoRefresh(fn, ms) {
+    refreshTimer = setInterval(() => {
+        if (!document.hidden) fn().catch(() => {});
+    }, ms);
+}
+
 // ---------- WebAuthn ----------
 
 async function createPasskey(options) {
@@ -251,7 +258,7 @@ async function viewDevices() {
         )));
     }
     await load();
-    refreshTimer = setInterval(() => load().catch(() => {}), 15000);
+    autoRefresh(load, 30000);
 }
 
 function sparkline(points, key, label, fmt) {
@@ -360,7 +367,7 @@ async function viewDevice(id) {
     ));
     await loadLogs();
     logBox.scrollTop = logBox.scrollHeight;
-    refreshTimer = setInterval(() => loadLogs().catch(() => {}), 10000);
+    autoRefresh(loadLogs, 20000);
 }
 
 // ---------- views: fleet logs ----------
