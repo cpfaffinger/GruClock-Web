@@ -1,5 +1,8 @@
 node_modules/
-.wrangler/
-.dev.vars
+dist/
+data/
+.env
+.env.local
 *.log
 .portal-api-key
+docker-compose.override.yml

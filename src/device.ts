@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Open device endpoint: clocks report their state, their configuration (without secrets) and new log lines.
 //
-// Built for the Workers/D1 free plan: a check-in costs one read (the device row) and one batch with one or two
-// writes (the device row and, when there are new log lines, one log chunk).
+// Kept cheap: a check-in costs one read (the device row) and one transaction with one or two writes (the device
+// row and, when there are new log lines, one log chunk).
 
+import type { Statement } from "./db";
 import { clip, Env, HttpError, intVar, json, optInt, readJson, sha256Hex } from "./util";
 
 const MAX_BODY = 32 * 1024;
@@ -167,7 +168,8 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     }
 
     const interval = intVar(env.CHECKIN_INTERVAL_S, 900);
-    const publicIp = request.headers.get("CF-Connecting-IP") ?? "";
+    // set by the reverse proxy (nginx: proxy_set_header X-Real-IP $remote_addr)
+    const publicIp = clip(request.headers.get("X-Real-IP") ?? "", 64);
     const sameBoot = existing !== null && existing.boot_id === bootId;
 
     // log lines of this check-in become one chunk; lines stored before (re-sent after a lost response) are skipped
@@ -209,7 +211,7 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
         intVar(env.HISTORY_HOURS, 48) * 3600,
     );
 
-    const statements: D1PreparedStatement[] = [
+    const statements: Statement[] = [
         env.DB.prepare(
             `INSERT INTO devices (id, key_hash, mac, model, fw, ip, public_ip, ssid, rssi, uptime_s, free_heap, max_block,
                                   reset_reason, time_valid, boot_id, interval_s, config, first_seen, last_seen, boot_seen,
@@ -219,10 +221,10 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
              ON CONFLICT (id) DO UPDATE SET
                 mac = ?3, model = ?4, fw = ?5, ip = ?6, public_ip = ?7, ssid = ?8, rssi = ?9, uptime_s = ?10,
                 free_heap = ?11, max_block = ?12, reset_reason = ?13, time_valid = ?14, boot_id = ?15,
-                interval_s = ?16, config = CASE WHEN ?19 THEN ?17 ELSE config END, last_seen = ?18,
-                boot_seen = CASE WHEN ?20 THEN ?18 ELSE boot_seen END, checkins = checkins + 1,
+                interval_s = ?16, config = CASE WHEN ?19 = 1 THEN ?17 ELSE devices.config END, last_seen = ?18,
+                boot_seen = CASE WHEN ?20 = 1 THEN ?18 ELSE devices.boot_seen END, checkins = devices.checkins + 1,
                 log_next = ?21, last_warning = ?22, warn_window_start = ?23, warn_window_count = ?24,
-                history = COALESCE(?25, history)`,
+                history = COALESCE(?25, devices.history)`,
         ).bind(
             id,
             keyHash,
@@ -272,7 +274,7 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
 }
 
 /**
- * Daily clean-up (cron trigger). Log chunks are kept by severity (the highest level in the chunk): INFO and below
+ * Daily clean-up (timer in server.ts). Log chunks are kept by severity (the highest level in the chunk): INFO and below
  * for LOG_RETENTION_INFO_DAYS, warnings for LOG_RETENTION_WARN_DAYS, errors for LOG_RETENTION_ERROR_DAYS, and
  * never more than LOG_MAX_CHUNKS_PER_DEVICE per device.
  */
@@ -292,7 +294,7 @@ export async function pruneData(env: Env): Promise<void> {
             `DELETE FROM log_chunks WHERE id IN (
                 SELECT id FROM (
                     SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY id DESC) AS rn FROM log_chunks
-                ) WHERE rn > ?)`,
+                ) ranked WHERE rn > ?)`,
         ).bind(maxChunks),
         env.DB.prepare("DELETE FROM challenges WHERE expires_at < ?").bind(now),
         env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),

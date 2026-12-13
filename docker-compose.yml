@@ -1,0 +1,85 @@
+# GruClock-Web as a docker compose project: the app and its own PostgreSQL.
+#
+#   cp .env.example .env    # fill in the values
+#   docker compose up -d --build
+#   docker compose exec app node dist/cli.js bootstrap-token   # code for the first passkey
+#
+# The app listens on 127.0.0.1:$HTTP_PORT only. A reverse proxy on the host (nginx, see deploy/nginx/) terminates
+# TLS, sets X-Forwarded-Proto and X-Real-IP, and must pass the device endpoints through on plain HTTP.
+#
+# No docker volumes: the database lives in plain files under ./data/postgres next to this file, so the whole
+# project folder can be copied to another (Linux) server. Postgres 18+ keeps its cluster in a major-version
+# subfolder (./data/postgres/<major>/docker); a major upgrade needs a dump/restore (see README).
+
+services:
+
+  app:
+    build:
+      context: ./
+      dockerfile: Dockerfile
+    image: gruclock-web:local
+    container_name: ${STAGENAME:-gruclock-web}
+    environment:
+      DATABASE_URL: postgresql://${DBUSER:?set DBUSER in .env}:${DBPASSWORD:?set DBPASSWORD in .env}@db:5432/${DBNAME:?set DBNAME in .env}
+      ORIGIN: ${ORIGIN:?set ORIGIN in .env}
+      RP_ID: ${RP_ID:?set RP_ID in .env}
+      RP_NAME: ${RP_NAME:-}
+      CHECKIN_INTERVAL_S: ${CHECKIN_INTERVAL_S:-}
+      LOG_INTERVAL_S: ${LOG_INTERVAL_S:-}
+      LOG_RETENTION_INFO_DAYS: ${LOG_RETENTION_INFO_DAYS:-}
+      LOG_RETENTION_WARN_DAYS: ${LOG_RETENTION_WARN_DAYS:-}
+      LOG_RETENTION_ERROR_DAYS: ${LOG_RETENTION_ERROR_DAYS:-}
+      LOG_MAX_CHUNKS_PER_DEVICE: ${LOG_MAX_CHUNKS_PER_DEVICE:-}
+      HISTORY_STEP_S: ${HISTORY_STEP_S:-}
+      HISTORY_HOURS: ${HISTORY_HOURS:-}
+      MAX_DEVICES: ${MAX_DEVICES:-}
+      TZ: ${TZ:-Europe/Vienna}
+      NODE_OPTIONS: --max-old-space-size=160
+    restart: always
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - 127.0.0.1:${HTTP_PORT:?set HTTP_PORT in .env}:3000
+    mem_limit: 256m
+    networks:
+      - gruclocknet
+
+  db:
+    image: postgres:19-alpine
+    container_name: ${STAGENAME:-gruclock-web}_db
+    # small host (1 GB RAM): a few connections, small buffers
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - max_connections=20
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=128MB
+    environment:
+      POSTGRES_USER: ${DBUSER}
+      POSTGRES_PASSWORD: ${DBPASSWORD}
+      POSTGRES_DB: ${DBNAME}
+      TZ: ${TZ:-Europe/Vienna}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    mem_limit: 256m
+    networks:
+      - gruclocknet
+
+networks:
+  gruclocknet:
+    name: ${STAGENAME:-gruclock-web}net
+    driver: bridge

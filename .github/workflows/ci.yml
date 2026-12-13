@@ -15,32 +15,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: lts/*
+          node-version: 26
           cache: npm
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run build
 
-  deploy:
-    # Deploys to Cloudflare when the repository has the CLOUDFLARE_API_TOKEN secret
-    # (and the CLOUDFLARE_ACCOUNT_ID variable). Forks without them only run the checks.
+  docker:
+    # the image the server builds with docker compose
     needs: check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    concurrency: deploy
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-          cache: npm
-      - run: npm ci
-      - name: Apply D1 migrations and deploy
-        if: env.CLOUDFLARE_API_TOKEN != ''
-        run: npm run deploy
-      - name: Skip deploy (no Cloudflare token configured)
-        if: env.CLOUDFLARE_API_TOKEN == ''
-        run: echo "CLOUDFLARE_API_TOKEN is not set, skipping the deployment."
+      - run: docker build -t gruclock-web:ci .

@@ -3,11 +3,11 @@
 
 import * as admin from "./admin";
 import * as auth from "./auth";
-import { handleCheckin, pruneData } from "./device";
+import { handleCheckin } from "./device";
 import { openApiSpec } from "./openapi";
 import { Env, HttpError, json } from "./util";
 
-const VERSION = "1.0.0";
+export const VERSION = "2.0.0";
 const DEVICE_PATHS = ["/api/v1/device/checkin", "/api/v1/info"];
 
 type Handler = (request: Request, env: Env, param: string) => Promise<Response>;
@@ -73,8 +73,8 @@ function checkCsrf(request: Request, env: Env) {
 export async function handle(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     // The clocks report over plain HTTP (an ESP8266 has no room for TLS next to an OTA image). Everything
-    // else (portal, passkeys, session cookie) is HTTPS only.
-    if (url.protocol === "http:" && !DEVICE_PATHS.includes(url.pathname)) {
+    // else (portal, passkeys, session cookie) is HTTPS only, as soon as the portal's ORIGIN is https.
+    if (url.protocol === "http:" && env.ORIGIN.startsWith("https:") && !DEVICE_PATHS.includes(url.pathname)) {
         url.protocol = "https:";
         return Response.redirect(url.toString(), 301);
     }
@@ -104,10 +104,3 @@ export async function handle(request: Request, env: Env): Promise<Response> {
         return json({ ok: false, error: "internal error" }, 500);
     }
 }
-
-export default {
-    fetch: (request: Request, env: Env) => handle(request, env),
-    scheduled: async (_controller: ScheduledController, env: Env, ctx: ExecutionContext) => {
-        ctx.waitUntil(pruneData(env));
-    },
-} satisfies ExportedHandler<Env>;

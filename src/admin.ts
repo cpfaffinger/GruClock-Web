@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Portal API (login or API key): fleet overview, device details, configuration, logs.
-// Queries are kept cheap for the D1 free plan: the device list reads one row per device, log views read
-// log chunks (one row per check-in) through the (device_id, id) index.
+// Queries are kept cheap: the device list reads one row per device, log views read log chunks (one row per
+// check-in) through the (device_id, id) index.
 
 import { requireAccess } from "./auth";
 import { logLevel } from "./device";
@@ -144,7 +144,7 @@ export async function searchLogs(request: Request, env: Env): Promise<Response> 
     const where: string[] = [];
     const args: (string | number)[] = [];
     if (q) {
-        where.push("c.lines LIKE ? ESCAPE '\\'");
+        where.push("c.lines ILIKE ? ESCAPE '\\'");
         args.push(`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
     }
     if (level === "ERROR") {
@@ -216,7 +216,7 @@ export async function fleetStats(request: Request, env: Env): Promise<Response> 
                     MIN(free_heap) AS min_free_heap, AVG(free_heap) AS avg_free_heap, MIN(rssi) AS min_rssi,
                     COALESCE(SUM(CASE WHEN warn_window_start > ?1 - ?2 THEN warn_window_count ELSE 0 END), 0)
                         AS warnings_24h,
-                    COALESCE(SUM(86400 / MAX(interval_s, 1)), 0) AS expected_checkins_per_day
+                    COALESCE(SUM(86400 / GREATEST(interval_s, 1)), 0) AS expected_checkins_per_day
              FROM devices`,
         ).bind(now, DAY_MS),
         env.DB.prepare("SELECT fw, COUNT(*) AS devices FROM devices GROUP BY fw ORDER BY devices DESC"),

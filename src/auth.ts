@@ -159,7 +159,7 @@ async function userId(env: Env): Promise<Uint8Array<ArrayBuffer>> {
         return fromB64url(row.value);
     }
     const id = b64url(randomBytes(16));
-    await env.DB.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('user_id', ?)").bind(id).run();
+    await env.DB.prepare("INSERT INTO meta (key, value) VALUES ('user_id', ?) ON CONFLICT (key) DO NOTHING").bind(id).run();
     const again = await env.DB.prepare("SELECT value FROM meta WHERE key = 'user_id'").first<{ value: string }>();
     return fromB64url(again?.value ?? id);
 }

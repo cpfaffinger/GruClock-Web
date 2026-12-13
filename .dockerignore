@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+.env
+.env.local
+.git/
+.github/
+test/
+*.log
+.portal-api-key

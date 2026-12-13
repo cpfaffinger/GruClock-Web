@@ -1,32 +1,37 @@
 {
   "name": "gruclock-web",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Open call-home portal for GruClock devices (Cloudflare Worker + D1, passkey login)",
+  "description": "Open call-home portal for GruClock devices (Node.js + PostgreSQL, docker compose, passkey login)",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "build": "esbuild src/server.ts src/cli.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outdir=dist --sourcemap",
+    "start": "node --enable-source-maps dist/server.js",
+    "dev": "npm run build && node --env-file-if-exists=.env.local --enable-source-maps dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
-    "db:migrate": "wrangler d1 migrations apply gruclock --remote",
-    "deploy": "wrangler d1 migrations apply gruclock --remote && wrangler deploy",
-    "token:bootstrap": "node scripts/bootstrap-token.mjs",
-    "key:create": "node scripts/api-key.mjs"
-  },
-  "allowScripts": {
-    "esbuild": true,
-    "workerd": true
+    "token:bootstrap": "node dist/cli.js bootstrap-token",
+    "key:create": "node dist/cli.js api-key"
   },
   "dependencies": {
     "@simplewebauthn/server": "^14.1.0",
+    "pg": "^8.23.1",
     "qrcode-generator": "^2.0.4"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261127.1",
+    "@electric-sql/pglite": "^0.6.3",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.2",
-    "wrangler": "^4.168.0"
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "allowScripts": {
+    "esbuild": true
   }
 }

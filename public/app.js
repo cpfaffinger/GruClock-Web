@@ -82,7 +82,7 @@ function setView(...nodes) {
     app.replaceChildren(...nodes);
 }
 
-// Auto refresh only while the tab is visible: every request costs D1 reads (free plan).
+// Auto refresh only while the tab is visible: no load from tabs nobody looks at.
 function autoRefresh(fn, ms) {
     refreshTimer = setInterval(() => {
         if (!document.hidden) fn().catch(() => {});

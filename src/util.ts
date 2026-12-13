@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Small helpers shared by the routes.
 
+import type { Database } from "./db";
+
+/** Static files of the portal (public/) */
+export interface Assets {
+    fetch(request: Request): Promise<Response>;
+}
+
 export interface Env {
-    DB: D1Database;
-    ASSETS: Fetcher;
+    DB: Database;
+    ASSETS: Assets;
     RP_ID: string;
     ORIGIN: string;
     RP_NAME: string;
