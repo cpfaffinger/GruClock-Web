@@ -65,17 +65,43 @@ function limitParam(url: URL, fallback: number, max: number): number {
     return Number.isFinite(n) && n > 0 ? Math.min(n, max) : fallback;
 }
 
+type HistoryRow = [atMs: number, freeHeap: number, rssi: number, uptimeS: number];
+
+/** check-in history from the device row ([seconds, heap, rssi, uptime] points), at most one point per `stepS` */
+function historyRows(raw: unknown, stepS = 0): HistoryRow[] {
+    const parsed = parseJson(raw, []);
+    const points = (Array.isArray(parsed) ? parsed : []).filter(
+        (p): p is number[] => Array.isArray(p) && typeof p[0] === "number",
+    );
+    const rows: HistoryRow[] = [];
+    let lastAt = -Infinity;
+    points.forEach((p, i) => {
+        if (p[0] - lastAt >= stepS || i === points.length - 1) {
+            rows.push([p[0] * 1000, p[1], p[2], p[3]]);
+            lastAt = p[0];
+        }
+    });
+    return rows;
+}
+
+/** the device list carries a thinned-out history (one point per 15 min) for the small charts in each row */
+const LIST_HISTORY_STEP_S = 15 * 60;
+
 export async function listDevices(request: Request, env: Env): Promise<Response> {
     await requireAccess(request, env, "read");
     const now = Date.now();
     const rows = await env.DB.prepare(
         `SELECT ${DEVICE_COLUMNS}, config_pending IS NOT NULL AS config_pending_set,
-            CASE WHEN warn_window_start > ?1 THEN warn_window_count ELSE 0 END AS warnings_24h
+            CASE WHEN warn_window_start > ?1 THEN warn_window_count ELSE 0 END AS warnings_24h, history
          FROM devices ORDER BY last_seen DESC`,
     )
         .bind(now - DAY_MS)
-        .all();
-    return json({ devices: rows.results, now });
+        .all<Record<string, unknown>>();
+    const devices = rows.results.map(({ history, ...device }) => ({
+        ...device,
+        history: historyRows(history, LIST_HISTORY_STEP_S),
+    }));
+    return json({ devices, now });
 }
 
 export async function getDevice(request: Request, env: Env, id: string): Promise<Response> {
@@ -90,11 +116,12 @@ export async function getDevice(request: Request, env: Env, id: string): Promise
     }
     const config = parseJson(device.config, {});
     const pending = parseJson(device.config_pending, null);
-    const parsed = parseJson(device.history, []);
-    const points: unknown[] = Array.isArray(parsed) ? parsed : [];
-    const history = points
-        .filter((p): p is number[] => Array.isArray(p))
-        .map(([at, freeHeap, rssi, uptime]) => ({ at: at * 1000, free_heap: freeHeap, rssi, uptime_s: uptime }));
+    const history = historyRows(device.history).map(([at, freeHeap, rssi, uptime]) => ({
+        at,
+        free_heap: freeHeap,
+        rssi,
+        uptime_s: uptime,
+    }));
     const { history: _raw, ...rest } = device;
     return json({ device: { ...rest, config, config_pending: pending }, history, now: Date.now() });
 }

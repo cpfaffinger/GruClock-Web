@@ -217,7 +217,9 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     // locate (firmware that reports locate_s): seconds the portal still wants the clock to show the locate screen
     const locateCapable = typeof body.locate_s === "number";
     const locateLeft = Math.max(0, Math.ceil(((existing?.locate_until ?? 0) - now) / 1000));
-    const interval = Math.min(intVar(env.CHECKIN_INTERVAL_S, 60), locateLeft > 0 ? LOCATE_INTERVAL_S : Infinity);
+    // while the clock is located (from here or on the clock) it checks in faster, so switching off takes effect soon
+    const located = locateLeft > 0 || (optInt(body.locate_s) ?? 0) > 0;
+    const interval = Math.min(intVar(env.CHECKIN_INTERVAL_S, 60), located ? LOCATE_INTERVAL_S : Infinity);
     // set by the reverse proxy (nginx: proxy_set_header X-Real-IP $remote_addr)
     const publicIp = clip(request.headers.get("X-Real-IP") ?? "", 64);
     const sameBoot = existing !== null && existing.boot_id === bootId;

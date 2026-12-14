@@ -7,7 +7,7 @@ import { handleCheckin } from "./device";
 import { openApiSpec } from "./openapi";
 import { Env, HttpError, json } from "./util";
 
-export const VERSION = "2.2.0";
+export const VERSION = "2.3.0";
 const DEVICE_PATHS = ["/api/v1/device/checkin", "/api/v1/info"];
 
 type Handler = (request: Request, env: Env, param: string) => Promise<Response>;

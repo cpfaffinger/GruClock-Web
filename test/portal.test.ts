@@ -352,15 +352,33 @@ describe("locate", () => {
         expect(devices.find((d) => d.id === ID)?.locate_s).toBe(297);
     });
 
+    it("lists devices with a thinned-out history", async () => {
+        const { devices } = (await (await api("/api/admin/devices")).json()) as { devices: Record<string, any>[] };
+        const d = devices.find((x) => x.id === ID)!;
+        expect(Array.isArray(d.history)).toBe(true);
+        expect(d.history.length).toBeGreaterThan(0);
+        const [at, heap, rssi, uptime] = d.history[d.history.length - 1];
+        expect(at).toBeGreaterThan(1e12); // milliseconds
+        expect([typeof heap, typeof rssi, typeof uptime]).toEqual(["number", "number", "number"]);
+    });
+
     it("switches off again", async () => {
         expect((await post({ seconds: 0 })).status).toBe(200);
         const body = await report(280);
         expect(body.locate_s).toBe(0);
-        expect(body.interval_s).toBe(60);
+        expect(body.interval_s).toBe(10); // the clock still shows it until it got this answer
+        expect((await report(0)).interval_s).toBe(60);
         // old firmware without locate_s gets no locate field
         await db.prepare("UPDATE devices SET last_seen = last_seen - 60000 WHERE id = 'gc-179f08'").run();
         const old = (await (await checkin({ id: "gc-179f08", key: KEY, boot_id: "a1", ...STATE })).json()) as Record<string, unknown>;
         expect(old.locate_s).toBeUndefined();
+    });
+
+    it("checks in faster while located on the clock itself", async () => {
+        const body = await report(120);
+        expect(body.locate_s).toBe(0);
+        expect(body.interval_s).toBe(10);
+        expect((await report(0)).interval_s).toBe(60);
     });
 });
 

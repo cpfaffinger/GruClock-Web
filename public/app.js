@@ -235,8 +235,34 @@ async function viewDevices() {
                 table)));
     setView(wrap);
 
+    // one set of small charts per device, kept across refreshes
+    const minis = new Map();
+    const miniCharts = (id) => {
+        if (!minis.has(id)) {
+            minis.set(id, {
+                rssi: historyChart("WLAN-Signal", "rssi", (v) => `${v} dBm`, () => ({ unit: 1, suffix: "dBm" }), { mini: true }),
+                uptime_s: historyChart("Uptime", "uptime_s", fmtUptime, () => ({ unit: 60, suffix: "min" }), { mini: true }),
+                free_heap: historyChart("Heap frei", "free_heap", fmtBytes, () => ({ unit: 1024, suffix: "KB" }), { mini: true }),
+            });
+        }
+        return minis.get(id);
+    };
+
     async function load() {
-        const { devices } = await api("/api/admin/devices");
+        const { devices, now } = await api("/api/admin/devices");
+        // the rows share time window and value range per column, so they can be compared at a glance
+        const histories = new Map(devices.map((d) => [d.id,
+            (d.history || []).map(([at, free_heap, rssi, uptime_s]) => ({ at, free_heap, rssi, uptime_s }))]));
+        const all = [...histories.values()].flat();
+        const range = (key) => {
+            const vs = all.map((p) => p[key]).filter((v) => typeof v === "number");
+            return { from: now - 48 * 3600 * 1000, to: now, min: key === "uptime_s" ? 0 : Math.min(...vs), max: Math.max(...vs) };
+        };
+        const views = { rssi: range("rssi"), uptime_s: range("uptime_s"), free_heap: range("free_heap") };
+        const cell = (d, key, text) => {
+            const chart = miniCharts(d.id)[key];
+            return h("td", { class: "with-chart" }, text, chart.el);
+        };
         const up = devices.filter(online).length;
         summary.textContent = `${devices.length} Geräte · ${up} online`;
         if (devices.length === 0) {
@@ -253,12 +279,16 @@ async function viewDevices() {
                 d.name ? h("div", { class: "muted small" }, d.id) : null),
             h("td", { class: "mono small" }, d.fw || "–"),
             h("td", { class: "mono small" }, d.ip || "–", h("div", { class: "muted small" }, d.public_ip || "")),
-            h("td", {}, d.ssid || "–", d.rssi !== null ? h("span", { class: "muted small" }, ` ${d.rssi} dBm`) : null),
-            h("td", {}, fmtUptime(d.uptime_s)),
-            h("td", {}, fmtBytes(d.free_heap)),
+            cell(d, "rssi", h("div", {}, d.ssid || "–", d.rssi !== null ? h("span", { class: "muted small" }, ` ${d.rssi} dBm`) : null)),
+            cell(d, "uptime_s", h("div", {}, fmtUptime(d.uptime_s))),
+            cell(d, "free_heap", h("div", {}, fmtBytes(d.free_heap))),
             h("td", {}, d.warnings_24h > 0 ? h("span", { class: "badge warn" }, d.warnings_24h) : "0"),
             h("td", { title: fmtDate(d.last_seen) }, fmtAgo(d.last_seen)),
         )));
+        for (const d of devices) {
+            const charts = miniCharts(d.id);
+            for (const key of Object.keys(charts)) charts[key].update(histories.get(d.id), views[key]);
+        }
     }
     await load();
     autoRefresh(load, 30000);
@@ -296,15 +326,17 @@ function niceTicks(min, max, count = 3) {
  * `fmt` formats the exact value in the tooltip. `axis(max)` returns the axis unit for the value range:
  * {unit, suffix} - ticks are round numbers in that unit (KB, hours, days), not in raw bytes or seconds.
  */
-function historyChart(label, key, fmt, axis) {
-    const H = 110, M = { top: 8, right: 10, bottom: 20, left: 58 };
+function historyChart(label, key, fmt, axis, { mini = false } = {}) {
+    const H = mini ? 30 : 110;
+    const M = mini ? { top: 4, right: 4, bottom: 4, left: 4 } : { top: 8, right: 10, bottom: 20, left: 58 };
     const title = h("strong", {}, label);
     const current = h("span", { class: "muted" });
-    const plot = h("div", { class: "chart-plot" });
+    const plot = h("div", { class: mini ? "chart-plot mini" : "chart-plot" });
     const tip = h("div", { class: "chart-tip", role: "status" });
-    const wrap = h("div", { class: "chart" }, h("div", { class: "small" }, title, current), plot);
+    const wrap = mini ? plot : h("div", { class: "chart" }, h("div", { class: "small" }, title, current), plot);
     let points = [];
     let lastWidth = 0;
+    let view = {}; // mini: {from, to, min, max} shared by all rows, so the rows compare
 
     function render() {
         const width = plot.clientWidth;
@@ -312,19 +344,21 @@ function historyChart(label, key, fmt, axis) {
         plot.replaceChildren();
         if (width === 0) return; // not on screen yet: the resize observer renders it
         if (points.length < 2) {
-            plot.append(h("div", { class: "muted small" }, "zu wenig Daten"));
+            if (!mini) plot.append(h("div", { class: "muted small" }, "zu wenig Daten"));
             return;
         }
-        const t0 = points[0].at, t1 = points[points.length - 1].at;
+        const t0 = view.from ?? points[0].at, t1 = view.to ?? points[points.length - 1].at;
         const values = points.map((p) => p.v);
         const { unit, suffix } = axis(Math.max(...values.map(Math.abs)));
-        const ticks = niceTicks(Math.min(...values) / unit, Math.max(...values) / unit).map((t) => t * unit);
-        const y0 = ticks[0], y1 = ticks[ticks.length - 1];
+        const ticks = mini ? [] : niceTicks(Math.min(...values) / unit, Math.max(...values) / unit).map((t) => t * unit);
+        let y0 = mini ? (view.min ?? Math.min(...values)) : ticks[0];
+        let y1 = mini ? (view.max ?? Math.max(...values)) : ticks[ticks.length - 1];
+        if (y0 === y1) { y0 -= 1; y1 += 1; }
         const iw = width - M.left - M.right, ih = H - M.top - M.bottom;
         const x = (t) => M.left + ((t - t0) / Math.max(t1 - t0, 1)) * iw;
         const y = (v) => M.top + ih - ((v - y0) / (y1 - y0)) * ih;
 
-        const svg = svgEl("svg", { width, height: H, viewBox: `0 0 ${width} ${H}`, class: "chart-svg", tabindex: 0,
+        const svg = svgEl("svg", { width, height: H, viewBox: `0 0 ${width} ${H}`, class: "chart-svg", tabindex: mini ? -1 : 0,
             "aria-label": `${label}, Verlauf ${fmtWhen(t0)} bis ${fmtWhen(t1)}` });
         // y axis: gridlines + labels
         for (const v of ticks) {
@@ -338,7 +372,7 @@ function historyChart(label, key, fmt, axis) {
         const first = new Date(t0);
         first.setMinutes(0, 0, 0);
         while (first.getTime() < t0 || first.getHours() % stepH !== 0) first.setHours(first.getHours() + 1);
-        for (let t = first.getTime(); t <= t1; t += stepH * 3600 * 1000) {
+        for (let t = first.getTime(); !mini && t <= t1; t += stepH * 3600 * 1000) {
             const d = new Date(t);
             const lbl = svgEl("text", { x: x(t), y: H - 5, "text-anchor": "middle", class: "chart-label" });
             lbl.textContent = d.getHours() === 0 ? WEEKDAYS[d.getDay()] : fmtClock(t);
@@ -356,7 +390,7 @@ function historyChart(label, key, fmt, axis) {
 
         // hover layer: crosshair snaps to the nearest check-in
         const cross = svgEl("line", { y1: M.top, y2: M.top + ih, class: "chart-cross" });
-        const dot = svgEl("circle", { r: 4, class: "chart-dot" });
+        const dot = svgEl("circle", { r: mini ? 3 : 4, class: "chart-dot" });
         const hover = svgEl("g", { class: "chart-hover" });
         hover.append(cross, dot);
         hover.setAttribute("visibility", "hidden");
@@ -369,7 +403,7 @@ function historyChart(label, key, fmt, axis) {
             cross.setAttribute("x1", px); cross.setAttribute("x2", px);
             dot.setAttribute("cx", px); dot.setAttribute("cy", py);
             hover.setAttribute("visibility", "visible");
-            tip.replaceChildren(h("strong", {}, fmt(p.v)), h("span", { class: "muted" }, fmtWhen(p.at)));
+            tip.replaceChildren(h("strong", {}, fmt(p.v)), h("span", { class: "muted" }, mini ? `${label} · ${fmtWhen(p.at)}` : fmtWhen(p.at)));
             tip.hidden = false;
             const tw = tip.offsetWidth;
             tip.style.transform = `translate(${Math.round(Math.min(Math.max(px - tw / 2, 0), width - tw))}px, 0)`;
@@ -399,7 +433,8 @@ function historyChart(label, key, fmt, axis) {
     new ResizeObserver(() => { if (plot.clientWidth !== lastWidth) render(); }).observe(plot);
     return {
         el: wrap,
-        update(history) {
+        update(history, shared = {}) {
+            view = shared;
             points = history.filter((p) => typeof p[key] === "number").map((p) => ({ at: p.at, v: p[key] }));
             current.textContent = points.length ? ` aktuell ${fmt(points[points.length - 1].v)}` : "";
             render();
@@ -429,12 +464,12 @@ function locateControl(id, reload) {
         button.className = wanted ? "locating" : "primary";
         duration.hidden = wanted;
         if (wanted && locating(d)) {
-            msg.textContent = `leuchtet · noch ${Math.max(1, Math.ceil((d.locate_until - Date.now()) / 60000))} min`;
+            msg.textContent = `leuchtet · noch ${Math.max(1, Math.ceil((d.locate_until - Date.now()) / 60000))} min · meldet sich alle ${d.interval_s} s`;
         } else if (wanted) {
             const eta = Math.round((d.last_seen + (d.interval_s || 60) * 1000 - Date.now()) / 1000);
             msg.textContent = eta > 0 ? `startet mit der nächsten Meldung (in etwa ${eta} s)` : "startet mit der nächsten Meldung";
         } else if (locating(d)) {
-            msg.textContent = "leuchtet noch (an der Uhr gestartet oder geht mit der nächsten Meldung aus)";
+            msg.textContent = `leuchtet noch (an der Uhr gestartet oder geht mit der nächsten Meldung aus) · meldet sich alle ${d.interval_s} s`;
         } else {
             msg.textContent = "";
         }

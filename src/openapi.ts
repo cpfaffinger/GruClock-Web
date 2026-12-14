@@ -131,7 +131,18 @@ export function openApiSpec(origin: string, version: string) {
                                                 items: {
                                                     allOf: [
                                                         { $ref: "#/components/schemas/Device" },
-                                                        { type: "object", properties: { warnings_24h: { type: "integer" } } },
+                                                        {
+                                                            type: "object",
+                                                            properties: {
+                                                                warnings_24h: { type: "integer" },
+                                                                history: {
+                                                                    type: "array",
+                                                                    description:
+                                                                        "48 h, one point per 15 min: [time in ms, free heap, rssi, uptime in s]",
+                                                                    items: { type: "array", items: { type: "number" } },
+                                                                },
+                                                            },
+                                                        },
                                                     ],
                                                 },
                                             },
