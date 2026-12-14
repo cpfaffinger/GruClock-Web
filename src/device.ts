@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Open device endpoint: clocks report their state, their configuration (without secrets) and new log lines.
+// Open device endpoint: clocks report their state, their configuration (without secrets) and new log lines, and
+// pick up configuration changes queued in the portal.
 //
-// Kept cheap: a check-in costs one read (the device row) and one transaction with one or two writes (the device
-// row and, when there are new log lines, one log chunk).
+// Kept cheap: a check-in costs one read (the device row) and one transaction with one to three writes (the device
+// row, the remote-configuration state and, when there are new log lines, one log chunk).
+//
+// Remote configuration (firmware that sends "remote_config"): the clocks talk plain HTTP, so a change is signed.
+// The portal sends each clock a random key once ("config_key", trust on first use; a clock that already holds one
+// ignores it). A queued change goes out as {rev, data, mac} with mac = HMAC-SHA256(key, "<id>\n<rev>\n<data>"); the
+// clock applies it only when the signature matches and rev is newer than the last applied one, then reports
+// {rev, result, result_rev} with its next check-in.
 
+import { createHmac, randomBytes } from "node:crypto";
 import type { Statement } from "./db";
 import { clip, Env, HttpError, intVar, json, optInt, readJson, sha256Hex } from "./util";
 
@@ -11,7 +19,7 @@ const MAX_BODY = 32 * 1024;
 const MAX_LINES = 100;
 const MAX_LINE_LEN = 300;
 const MAX_CONFIG_LEN = 8 * 1024;
-const MIN_SECONDS_BETWEEN_CHECKINS = 5;
+const MIN_SECONDS_BETWEEN_CHECKINS = 2; // a clock checks in again after 3 s to report a configuration change
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const ID_RE = /^gc-[0-9a-f]{6,12}$/;
@@ -38,6 +46,34 @@ export interface CheckinBody {
     config?: unknown;
     log_seq?: unknown;
     logs?: unknown;
+    remote_config?: unknown;
+}
+
+/** what a clock with remote configuration reports about it */
+interface RemoteState {
+    key: boolean; // holds a signing key
+    rev: number; // newest change revision handled
+    result: string; // result of the newest change received
+    resultRev: number; // revision that result belongs to
+}
+
+function remoteState(raw: unknown): RemoteState | null {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        return null;
+    }
+    const r = raw as Record<string, unknown>;
+    const rev = optInt(r.rev);
+    const resultRev = optInt(r.result_rev);
+    return {
+        key: r.key === true,
+        rev: rev !== null && rev >= 0 ? rev : 0,
+        result: clip(r.result, 200),
+        resultRev: resultRev !== null && resultRev >= 0 ? resultRev : 0,
+    };
+}
+
+export function configMac(key: string, id: string, rev: number, data: string): string {
+    return createHmac("sha256", key).update(`${id}\n${rev}\n${data}`, "utf8").digest("hex");
 }
 
 /** Remove anything that looks like a secret, recursively (the firmware never sends secrets, this is a safety net). */
@@ -123,6 +159,11 @@ interface ExistingDevice {
     warn_window_start: number;
     warn_window_count: number;
     history: string;
+    config_key: string | null;
+    config_pending: string | null;
+    config_rev: number;
+    config_reported_at: number;
+    config_wanted: boolean;
 }
 
 export async function handleCheckin(request: Request, env: Env): Promise<Response> {
@@ -138,7 +179,8 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     const now = Date.now();
     const keyHash = await sha256Hex(key);
     const existing = await env.DB.prepare(
-        `SELECT key_hash, last_seen, boot_id, log_next, last_warning, warn_window_start, warn_window_count, history
+        `SELECT key_hash, last_seen, boot_id, log_next, last_warning, warn_window_start, warn_window_count, history,
+                config_key, config_pending, config_rev, config_reported_at, config_wanted
          FROM devices WHERE id = ?`,
     )
         .bind(id)
@@ -167,7 +209,7 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
         }
     }
 
-    const interval = intVar(env.CHECKIN_INTERVAL_S, 900);
+    const interval = intVar(env.CHECKIN_INTERVAL_S, 60);
     // set by the reverse proxy (nginx: proxy_set_header X-Real-IP $remote_addr)
     const publicIp = clip(request.headers.get("X-Real-IP") ?? "", 64);
     const sameBoot = existing !== null && existing.boot_id === bootId;
@@ -207,7 +249,7 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     const history = appendHistory(
         existing?.history,
         [Math.floor(now / 1000), optInt(body.free_heap), optInt(body.rssi), optInt(body.uptime_s)],
-        intVar(env.HISTORY_STEP_S, 840),
+        intVar(env.HISTORY_STEP_S, 300),
         intVar(env.HISTORY_HOURS, 48) * 3600,
     );
 
@@ -215,16 +257,19 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
         env.DB.prepare(
             `INSERT INTO devices (id, key_hash, mac, model, fw, ip, public_ip, ssid, rssi, uptime_s, free_heap, max_block,
                                   reset_reason, time_valid, boot_id, interval_s, config, first_seen, last_seen, boot_seen,
-                                  checkins, log_next, last_warning, warn_window_start, warn_window_count, history)
+                                  checkins, log_next, last_warning, warn_window_start, warn_window_count, history,
+                                  config_reported_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, ?18, 1,
-                     ?21, ?22, ?23, ?24, COALESCE(?25, '[]'))
+                     ?21, ?22, ?23, ?24, COALESCE(?25, '[]'), CASE WHEN ?19 = 1 THEN ?18 ELSE 0 END)
              ON CONFLICT (id) DO UPDATE SET
                 mac = ?3, model = ?4, fw = ?5, ip = ?6, public_ip = ?7, ssid = ?8, rssi = ?9, uptime_s = ?10,
                 free_heap = ?11, max_block = ?12, reset_reason = ?13, time_valid = ?14, boot_id = ?15,
                 interval_s = ?16, config = CASE WHEN ?19 = 1 THEN ?17 ELSE devices.config END, last_seen = ?18,
                 boot_seen = CASE WHEN ?20 = 1 THEN ?18 ELSE devices.boot_seen END, checkins = devices.checkins + 1,
                 log_next = ?21, last_warning = ?22, warn_window_start = ?23, warn_window_count = ?24,
-                history = COALESCE(?25, devices.history)`,
+                history = COALESCE(?25, devices.history),
+                config_reported_at = CASE WHEN ?19 = 1 THEN ?18 ELSE devices.config_reported_at END,
+                config_wanted = CASE WHEN ?19 = 1 THEN FALSE ELSE devices.config_wanted END`,
         ).bind(
             id,
             keyHash,
@@ -253,6 +298,45 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
             history,
         ),
     ];
+    // remote configuration: hand out the signing key, send a queued change, take over the clock's result
+    const remote = remoteState(body.remote_config);
+    const reply: Record<string, unknown> = {};
+    if (remote) {
+        let issuedKey: string | null = null;
+        if (!remote.key) {
+            // the clock holds no key (new, or its portal URL was changed): it accepts the first one it gets
+            issuedKey = randomBytes(16).toString("hex");
+            reply.config_key = issuedKey;
+        }
+        const pending = existing?.config_pending ?? null;
+        const rev = existing?.config_rev ?? 0;
+        if (pending !== null && remote.rev < rev) {
+            const key = issuedKey ?? existing?.config_key ?? null;
+            if (key !== null) {
+                reply.config_set = { rev, data: pending, mac: configMac(key, id, rev, pending) };
+            }
+        }
+        const appliedResult = remote.result && remote.resultRev === remote.rev ? remote.result : "ok";
+        statements.push(
+            env.DB.prepare(
+                `UPDATE devices SET remote_config = TRUE, config_device_rev = ?2,
+                    config_key = COALESCE(?3, config_key),
+                    config_result = CASE
+                        WHEN config_pending IS NOT NULL AND config_rev <= ?2 THEN ?4
+                        WHEN config_pending IS NOT NULL AND config_rev = ?5 AND ?6 <> '' THEN ?6
+                        ELSE config_result END,
+                    config_applied_at = CASE
+                        WHEN config_pending IS NOT NULL AND config_rev <= ?2 THEN ?7 ELSE config_applied_at END,
+                    config_pending = CASE WHEN config_rev <= ?2 THEN NULL ELSE config_pending END
+                 WHERE id = ?1`,
+            ).bind(id, remote.rev, issuedKey, appliedResult, remote.resultRev, remote.result, now),
+        );
+    }
+    // ask for the configuration when the portal has none (device re-created) or the operator wants a fresh copy
+    if (body.config === undefined && (!existing || existing.config_reported_at === 0 || existing.config_wanted)) {
+        reply.send_config = true;
+    }
+
     if (chunkLines.length > 0) {
         statements.push(
             env.DB.prepare(
@@ -266,10 +350,11 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     return json({
         ok: true,
         interval_s: interval,
-        log_interval_s: intVar(env.LOG_INTERVAL_S, 60),
+        log_interval_s: intVar(env.LOG_INTERVAL_S, 15),
         ack_seq: ackSeq,
         accepted: chunkLines.length,
         server_time: Math.floor(now / 1000),
+        ...reply,
     });
 }
 

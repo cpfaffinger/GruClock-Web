@@ -4,13 +4,27 @@
 // check-in) through the (device_id, id) index.
 
 import { requireAccess } from "./auth";
+import { MAX_CHANGE_BYTES, validateClockSettings, type ClockSettings } from "./clockconfig";
 import { logLevel } from "./device";
 import { clip, Env, HttpError, json, readJson, text } from "./util";
 
 const DAY_MS = 86400 * 1000;
 
 const DEVICE_COLUMNS = `id, name, notes, mac, model, fw, ip, public_ip, ssid, rssi, uptime_s, free_heap, max_block,
-    reset_reason, time_valid, interval_s, first_seen, last_seen, boot_seen, checkins, last_warning`;
+    reset_reason, time_valid, interval_s, first_seen, last_seen, boot_seen, checkins, last_warning, remote_config,
+    config_rev, config_device_rev, config_result, config_requested_at, config_applied_at, config_reported_at,
+    config_wanted, config_key IS NOT NULL AS config_key_set`;
+
+function parseJson(raw: unknown, fallback: unknown): unknown {
+    if (raw === null || raw === undefined) {
+        return fallback;
+    }
+    try {
+        return JSON.parse(String(raw));
+    } catch {
+        return fallback;
+    }
+}
 
 interface ChunkRow {
     id: number;
@@ -55,7 +69,7 @@ export async function listDevices(request: Request, env: Env): Promise<Response>
     await requireAccess(request, env, "read");
     const now = Date.now();
     const rows = await env.DB.prepare(
-        `SELECT ${DEVICE_COLUMNS},
+        `SELECT ${DEVICE_COLUMNS}, config_pending IS NOT NULL AS config_pending_set,
             CASE WHEN warn_window_start > ?1 THEN warn_window_count ELSE 0 END AS warnings_24h
          FROM devices ORDER BY last_seen DESC`,
     )
@@ -66,30 +80,116 @@ export async function listDevices(request: Request, env: Env): Promise<Response>
 
 export async function getDevice(request: Request, env: Env, id: string): Promise<Response> {
     await requireAccess(request, env, "read");
-    const device = await env.DB.prepare(`SELECT ${DEVICE_COLUMNS}, config, history FROM devices WHERE id = ?`)
+    const device = await env.DB.prepare(
+        `SELECT ${DEVICE_COLUMNS}, config, config_pending, history FROM devices WHERE id = ?`,
+    )
         .bind(id)
         .first<Record<string, unknown>>();
     if (!device) {
         throw new HttpError(404, "device not found");
     }
-    let config: unknown = {};
-    let points: unknown[] = [];
-    try {
-        config = JSON.parse(String(device.config ?? "{}"));
-    } catch {
-        config = {};
-    }
-    try {
-        const parsed: unknown = JSON.parse(String(device.history ?? "[]"));
-        points = Array.isArray(parsed) ? parsed : [];
-    } catch {
-        points = [];
-    }
+    const config = parseJson(device.config, {});
+    const pending = parseJson(device.config_pending, null);
+    const parsed = parseJson(device.history, []);
+    const points: unknown[] = Array.isArray(parsed) ? parsed : [];
     const history = points
         .filter((p): p is number[] => Array.isArray(p))
         .map(([at, freeHeap, rssi, uptime]) => ({ at: at * 1000, free_heap: freeHeap, rssi, uptime_s: uptime }));
     const { history: _raw, ...rest } = device;
-    return json({ device: { ...rest, config }, history, now: Date.now() });
+    return json({ device: { ...rest, config, config_pending: pending }, history, now: Date.now() });
+}
+
+interface QueueRow {
+    remote_config: boolean;
+    config_pending: string | null;
+    config_rev: number;
+    config_device_rev: number;
+}
+
+/**
+ * Queue a change of the clock settings for one device. Not yet fetched changes are merged (newer values win); the
+ * clock gets the merged change with its next check-in. Returns the new revision.
+ */
+async function queueChange(env: Env, id: string, settings: ClockSettings): Promise<number> {
+    const row = await env.DB.prepare(
+        "SELECT remote_config, config_pending, config_rev, config_device_rev FROM devices WHERE id = ?",
+    )
+        .bind(id)
+        .first<QueueRow>();
+    if (!row) {
+        throw new HttpError(404, `device not found: ${id}`);
+    }
+    if (!row.remote_config) {
+        throw new HttpError(409, `${id}: the firmware of this clock cannot be configured from the portal yet`);
+    }
+    const merged = { ...(parseJson(row.config_pending, {}) as ClockSettings), ...settings };
+    const data = JSON.stringify(merged);
+    if (Buffer.byteLength(data) > MAX_CHANGE_BYTES) {
+        throw new HttpError(400, "change too large for the clock (max 1 KB)");
+    }
+    // newer than anything the clock has seen (its counter survives a re-created device row)
+    const rev = Math.max(row.config_rev, row.config_device_rev) + 1;
+    await env.DB.prepare(
+        `UPDATE devices SET config_pending = ?, config_rev = ?, config_requested_at = ?, config_result = ''
+         WHERE id = ?`,
+    )
+        .bind(data, rev, Date.now(), id)
+        .run();
+    return rev;
+}
+
+export async function setDeviceConfig(request: Request, env: Env, id: string): Promise<Response> {
+    await requireAccess(request, env, "write");
+    const settings = validateClockSettings(await readJson<unknown>(request, 8 * 1024));
+    const rev = await queueChange(env, id, settings);
+    return json({ ok: true, rev });
+}
+
+/** the same change for several clocks: {"devices": ["gc-…", …] | "all", "settings": {…}} */
+export async function setFleetConfig(request: Request, env: Env): Promise<Response> {
+    await requireAccess(request, env, "write");
+    const body = await readJson<{ devices?: unknown; settings?: unknown }>(request, 64 * 1024);
+    const settings = validateClockSettings(body.settings);
+    let ids: string[];
+    if (body.devices === "all") {
+        const rows = await env.DB.prepare("SELECT id FROM devices WHERE remote_config ORDER BY id").all<{ id: string }>();
+        ids = rows.results.map((r) => r.id);
+    } else if (Array.isArray(body.devices) && body.devices.every((d) => typeof d === "string")) {
+        ids = [...new Set(body.devices as string[])].slice(0, 500);
+    } else {
+        throw new HttpError(400, 'devices: list of device ids or "all"');
+    }
+    const queued: { id: string; rev: number }[] = [];
+    const failed: { id: string; error: string }[] = [];
+    for (const id of ids) {
+        try {
+            queued.push({ id, rev: await queueChange(env, id, settings) });
+        } catch (e) {
+            failed.push({ id, error: e instanceof Error ? e.message : String(e) });
+        }
+    }
+    return json({ ok: failed.length === 0, queued, failed });
+}
+
+export async function cancelDeviceConfig(request: Request, env: Env, id: string): Promise<Response> {
+    await requireAccess(request, env, "write");
+    const result = await env.DB.prepare("UPDATE devices SET config_pending = NULL, config_result = '' WHERE id = ?")
+        .bind(id)
+        .run();
+    if (result.meta.changes !== 1) {
+        throw new HttpError(404, "device not found");
+    }
+    return json({ ok: true });
+}
+
+/** ask the clock to send its configuration with the next check-in */
+export async function requestDeviceConfig(request: Request, env: Env, id: string): Promise<Response> {
+    await requireAccess(request, env, "write");
+    const result = await env.DB.prepare("UPDATE devices SET config_wanted = TRUE WHERE id = ?").bind(id).run();
+    if (result.meta.changes !== 1) {
+        throw new HttpError(404, "device not found");
+    }
+    return json({ ok: true });
 }
 
 export async function deviceLogs(request: Request, env: Env, id: string): Promise<Response> {

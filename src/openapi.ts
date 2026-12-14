@@ -55,6 +55,38 @@ const logLine = {
 
 const idParam = { name: "id", in: "path", required: true, schema: { type: "string" }, example: "gc-179f08" };
 
+const clockSettings = {
+    type: "object",
+    description: "Partial clock settings; same rules as the clock's POST /api/v1/clock/config",
+    properties: {
+        tz_name: { type: "string", maxLength: 40, example: "Europe/Vienna" },
+        timezone: { type: "string", description: "POSIX TZ", example: "CET-1CEST,M3.5.0,M10.5.0/3" },
+        ntp_server: { type: "string" },
+        ntp_server2: { type: "string", description: "empty = none" },
+        pages: { type: "integer", minimum: 1, maximum: 7, description: "bit mask: 1 clock, 2 date, 4 countdown" },
+        page_durations: { type: "array", items: { type: "integer", minimum: 3, maximum: 3600 }, minItems: 3, maxItems: 3 },
+        clock_show_seconds: { type: "boolean" },
+        clock_blink_colon: { type: "boolean" },
+        clock_seconds_bar: { type: "boolean" },
+        color_rotate_seconds: { type: "integer", minimum: 2, maximum: 3600 },
+        colors: {
+            type: "array",
+            minItems: 3,
+            maxItems: 3,
+            items: {
+                type: "object",
+                properties: {
+                    mode: { type: "integer", enum: [0, 1, 2], description: "0 fixed, 1 seconds gradient, 2 rotating" },
+                    color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                },
+            },
+        },
+        countdown_target: { type: "string", description: "local time YYYY-MM-DDTHH:MM, empty = not set" },
+        countdown_title: { type: "string", description: "max 24 bytes UTF-8" },
+    },
+    additionalProperties: false,
+};
+
 export function openApiSpec(origin: string, version: string) {
     return {
         openapi: "3.1.0",
@@ -71,7 +103,7 @@ export function openApiSpec(origin: string, version: string) {
         servers: [{ url: origin }],
         components: {
             securitySchemes: { apiKey: { type: "http", scheme: "bearer", description: "gck_... key" } },
-            schemas: { Device: device, LogLine: logLine },
+            schemas: { Device: device, LogLine: logLine, ClockSettings: clockSettings },
         },
         security: [{ apiKey: [] }],
         paths: {
@@ -133,6 +165,60 @@ export function openApiSpec(origin: string, version: string) {
                 delete: {
                     summary: "Remove the device and its logs; it registers again with its next check-in (read + write key)",
                     responses: { "200": { description: "Removed" }, "403": errorResponse },
+                },
+            },
+            "/api/admin/devices/{id}/config": {
+                parameters: [idParam],
+                put: {
+                    summary:
+                        "Queue a change of the clock settings (read + write key). The clock fetches it with its next " +
+                        "check-in and reports the result (device fields config_result, config_applied_at). Changes not " +
+                        "yet fetched are merged.",
+                    requestBody: {
+                        content: { "application/json": { schema: { $ref: "#/components/schemas/ClockSettings" } } },
+                    },
+                    responses: {
+                        "200": { description: "Queued, with the revision" },
+                        "400": errorResponse,
+                        "404": errorResponse,
+                        "409": { description: "Firmware without remote configuration" },
+                    },
+                },
+                delete: {
+                    summary: "Withdraw a queued change the clock has not fetched yet (read + write key)",
+                    responses: { "200": { description: "Withdrawn" }, "404": errorResponse },
+                },
+            },
+            "/api/admin/devices/{id}/config/refresh": {
+                parameters: [idParam],
+                post: {
+                    summary: "Ask the clock to send its configuration with the next check-in (read + write key)",
+                    responses: { "200": { description: "Requested" }, "404": errorResponse },
+                },
+            },
+            "/api/admin/config": {
+                put: {
+                    summary: "Queue the same change for several clocks (read + write key)",
+                    requestBody: {
+                        content: {
+                            "application/json": {
+                                schema: {
+                                    type: "object",
+                                    required: ["devices", "settings"],
+                                    properties: {
+                                        devices: {
+                                            oneOf: [
+                                                { type: "array", items: { type: "string" } },
+                                                { type: "string", enum: ["all"] },
+                                            ],
+                                        },
+                                        settings: { $ref: "#/components/schemas/ClockSettings" },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    responses: { "200": { description: "queued: [{id, rev}], failed: [{id, error}]" }, "400": errorResponse },
                 },
             },
             "/api/admin/devices/{id}/logs": {

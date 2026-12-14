@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { newApiKey } from "../src/auth";
 import { loadEnv } from "../src/config";
 import { Database, migrate, pgliteDriver, translate } from "../src/db";
-import { pruneData } from "../src/device";
+import { configMac, pruneData } from "../src/device";
 import { handle } from "../src/index";
 import { staticAssets } from "../src/static";
 import { sha256Hex, type Env } from "../src/util";
@@ -51,7 +51,7 @@ async function addKey(scope: "read" | "write") {
 
 beforeAll(async () => {
     db = new Database(await pgliteDriver());
-    expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual(["0001_init.sql"]);
+    expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual(["0001_init.sql", "0002_remote_config.sql"]);
     expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual([]);
     env = loadEnv(db, staticAssets(resolve(__dirname, "../public")), {
         ORIGIN,
@@ -93,7 +93,9 @@ describe("device check-in", () => {
         });
         expect(res.status).toBe(200);
         const body = (await res.json()) as Record<string, unknown>;
-        expect(body).toMatchObject({ ok: true, interval_s: 900, log_interval_s: 60, ack_seq: 2, accepted: 2 });
+        expect(body).toMatchObject({ ok: true, interval_s: 60, log_interval_s: 15, ack_seq: 2, accepted: 2 });
+        expect(body.send_config).toBeUndefined(); // the config came with this check-in
+        expect(body.config_key).toBeUndefined(); // old firmware: no remote configuration
     });
 
     it("refuses another key for a known id and rate limits", async () => {
@@ -165,7 +167,7 @@ describe("portal API", () => {
 
     it("computes fleet stats", async () => {
         const stats = (await (await api("/api/admin/stats")).json()) as Record<string, any>;
-        expect(stats.totals).toMatchObject({ devices: 1, online: 1, warnings_24h: 2, expected_checkins_per_day: 96 });
+        expect(stats.totals).toMatchObject({ devices: 1, online: 1, warnings_24h: 2, expected_checkins_per_day: 1440 });
         expect(typeof stats.totals.avg_free_heap).toBe("number");
         expect(stats.firmware).toEqual([{ fw: "gruclock-v1.1.0", devices: 1 }]);
     });
@@ -184,6 +186,122 @@ describe("portal API", () => {
         expect((await api("/api/admin/devices/gc-aaaaaa", writeKey, { method: "DELETE" })).status).toBe(200);
         const left = await db.prepare("SELECT COUNT(*) AS n FROM log_chunks WHERE device_id = ?").bind("gc-aaaaaa").first();
         expect(left).toEqual({ n: 0 });
+    });
+});
+
+describe("remote configuration", () => {
+    const ID = "gc-bbbbbb";
+    const CONFIG = { tz_name: "Europe/Vienna", pages: 7, countdown_title: "Neue Lage" };
+    let cfgKey = "";
+
+    const put = (path: string, body: unknown, key = writeKey) =>
+        api(path, key, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    async function report(remote: Record<string, unknown>, extra: Record<string, unknown> = {}, id = ID) {
+        await db.prepare("UPDATE devices SET last_seen = last_seen - 60000 WHERE id = ?").bind(id).run();
+        const res = await checkin({ id, key: KEY, boot_id: "c1", ...STATE, remote_config: { v: 1, ...remote }, ...extra });
+        expect(res.status).toBe(200);
+        return (await res.json()) as Record<string, any>;
+    }
+    const row = (id = ID) => db.prepare("SELECT * FROM devices WHERE id = ?").bind(id).first<Record<string, any>>();
+
+    it("refuses clocks whose firmware cannot be configured remotely", async () => {
+        expect((await put("/api/admin/devices/gc-179f08/config", { pages: 3 })).status).toBe(409);
+    });
+
+    it("hands a new clock its signing key once it asks without one", async () => {
+        const body = await report({ key: false, rev: 0 }, { config: CONFIG });
+        expect(body.config_key).toMatch(/^[0-9a-f]{32}$/);
+        expect(body.config_set).toBeUndefined();
+        expect(body.send_config).toBeUndefined();
+        cfgKey = body.config_key;
+        expect((await row())?.config_key).toBe(cfgKey);
+        const again = await report({ key: true, rev: 0 });
+        expect(again.config_key).toBeUndefined();
+    });
+
+    it("validates changes and needs a write key", async () => {
+        expect((await put(`/api/admin/devices/${ID}/config`, { pages: 3 }, readKey)).status).toBe(403);
+        for (const bad of [{ wifi_password: "x" }, { pages: 0 }, { colors: [{ mode: 0, color: "#fff" }] }, {},
+            { countdown_target: "2026-02-30T10:00" }, { countdown_title: "ä".repeat(13) }, { timezone: "CET 1" }]) {
+            expect((await put(`/api/admin/devices/${ID}/config`, bad)).status, JSON.stringify(bad)).toBe(400);
+        }
+        expect((await put("/api/admin/devices/gc-404040/config", { pages: 3 })).status).toBe(404);
+    });
+
+    it("merges queued changes and sends them signed with the next check-in", async () => {
+        expect(await (await put(`/api/admin/devices/${ID}/config`, { countdown_title: "Neu", pages: 5 })).json())
+            .toEqual({ ok: true, rev: 1 });
+        expect(await (await put(`/api/admin/devices/${ID}/config`, { pages: 3 })).json()).toEqual({ ok: true, rev: 2 });
+        const { devices } = (await (await api("/api/admin/devices")).json()) as { devices: Record<string, unknown>[] };
+        expect(devices.find((d) => d.id === ID)).toMatchObject({ config_pending_set: true, remote_config: true });
+
+        const body = await report({ key: true, rev: 0 });
+        expect(body.config_set.rev).toBe(2);
+        expect(JSON.parse(body.config_set.data)).toEqual({ countdown_title: "Neu", pages: 3 });
+        expect(body.config_set.mac).toBe(configMac(cfgKey, ID, 2, body.config_set.data));
+        expect(body.config_set.mac).not.toBe(configMac(cfgKey, "gc-cccccc", 2, body.config_set.data));
+    });
+
+    it("takes the clock's result over and stops sending the change", async () => {
+        const body = await report({ key: true, rev: 2, result: "ok", result_rev: 2 }, { config: { ...CONFIG, pages: 3 } });
+        expect(body.config_set).toBeUndefined();
+        expect(await row()).toMatchObject({ config_pending: null, config_result: "ok", config_device_rev: 2 });
+        const detail = (await (await api(`/api/admin/devices/${ID}`)).json()) as { device: Record<string, any> };
+        expect(detail.device).toMatchObject({ config_pending: null, config_key_set: true, config_rev: 2 });
+        expect(detail.device.config.pages).toBe(3);
+        expect(detail.device.config_key).toBeUndefined();
+    });
+
+    it("keeps a change the clock refused and shows why", async () => {
+        await put(`/api/admin/devices/${ID}/config`, { clock_blink_colon: true });
+        const body = await report({ key: true, rev: 2, result: "error: signature invalid (rev 3)", result_rev: 3 });
+        expect(body.config_set.rev).toBe(3);
+        expect(await row()).toMatchObject({ config_result: "error: signature invalid (rev 3)" });
+        expect(JSON.parse(String((await row())?.config_pending))).toEqual({ clock_blink_colon: true });
+        // an invalid value is handled by the clock (rev counts as done) and reported as an error
+        const done = await report({ key: true, rev: 3, result: "error: pages: at least one page", result_rev: 3 });
+        expect(done.config_set).toBeUndefined();
+        expect(await row()).toMatchObject({ config_pending: null, config_result: "error: pages: at least one page" });
+    });
+
+    it("withdraws a queued change", async () => {
+        await put(`/api/admin/devices/${ID}/config`, { clock_seconds_bar: false });
+        expect((await api(`/api/admin/devices/${ID}/config`, writeKey, { method: "DELETE" })).status).toBe(200);
+        expect((await report({ key: true, rev: 3 })).config_set).toBeUndefined();
+        // the revision keeps counting, a withdrawn one is never reused
+        expect(await (await put(`/api/admin/devices/${ID}/config`, { clock_seconds_bar: false })).json())
+            .toEqual({ ok: true, rev: 5 });
+        await api(`/api/admin/devices/${ID}/config`, writeKey, { method: "DELETE" });
+    });
+
+    it("asks the clock for its configuration when wanted", async () => {
+        expect((await api(`/api/admin/devices/${ID}/config/refresh`, writeKey, { method: "POST" })).status).toBe(200);
+        expect((await report({ key: true, rev: 3 })).send_config).toBe(true);
+        expect((await report({ key: true, rev: 3 }, { config: CONFIG })).send_config).toBeUndefined();
+        expect((await report({ key: true, rev: 3 })).send_config).toBeUndefined();
+        expect((await row())?.config_wanted).toBe(false);
+    });
+
+    it("re-creates a deleted clock: asks for its config, continues its revisions, issues a key", async () => {
+        await api(`/api/admin/devices/${ID}`, writeKey, { method: "DELETE" });
+        const body = await checkin({ id: ID, key: KEY, boot_id: "c1", ...STATE, remote_config: { v: 1, key: true, rev: 7 } });
+        const res = (await body.json()) as Record<string, unknown>;
+        expect(res.send_config).toBe(true);
+        expect(res.config_key).toBeUndefined(); // the clock keeps its key; the portal has none until re-keyed
+        expect(await (await put(`/api/admin/devices/${ID}/config`, { pages: 1 })).json()).toEqual({ ok: true, rev: 8 });
+        // without the key the change cannot be signed and is not sent; a clock without key gets a new one
+        expect((await report({ key: true, rev: 7 })).config_set).toBeUndefined();
+        const rekey = await report({ key: false, rev: 7 });
+        expect(rekey.config_set.mac).toBe(configMac(rekey.config_key, ID, 8, rekey.config_set.data));
+    });
+
+    it("queues one change for the whole fleet", async () => {
+        const all = (await (await put("/api/admin/config", { devices: "all", settings: { clock_blink_colon: true } })).json()) as Record<string, any>;
+        expect(all.queued.map((q: { id: string }) => q.id)).toEqual([ID]);
+        const some = (await (await put("/api/admin/config", { devices: [ID, "gc-179f08"], settings: { pages: 7 } })).json()) as Record<string, any>;
+        expect(some.ok).toBe(false);
+        expect(some.failed[0].id).toBe("gc-179f08");
+        expect((await put("/api/admin/config", { devices: "some", settings: { pages: 7 } })).status).toBe(400);
     });
 });
 

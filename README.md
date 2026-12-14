@@ -11,7 +11,8 @@ Läuft unter **https://gruclock-admin.gleesh.net**. Jeder kann eine eigene Insta
 ## Funktionen
 
 - **Geräteübersicht:** online/offline, Firmware, lokale und öffentliche IP, WLAN und Signal, Laufzeit, freier Speicher, Warnungen der letzten 24 h, letzte Meldung
-- **Gerätedetail:** Status, Verlauf über 48 h (Speicher, Signal, Laufzeit), Konfiguration als JSON (ohne Passwörter/Token), Log live mitlaufend, als Text herunterladbar, Name und Notizen pro Gerät
+- **Gerätedetail:** Status, Verlauf über 48 h (Speicher, Signal, Laufzeit), gemeldete Konfiguration (ohne Passwörter/Token), Log live mitlaufend, als Text herunterladbar, Name und Notizen pro Gerät
+- **Uhren aus dem Portal einstellen:** Zeitzone, NTP-Server, Seiten und ihre Dauer, Farben, Sekundenanzeige, Countdown, für eine Uhr oder alle auf einmal. Die Uhr holt die Änderung mit ihrer nächsten Meldung ab (höchstens 60 s) und meldet das Ergebnis. WLAN, API-Token und Portal-Adresse lassen sich so nie ändern (siehe [Fernkonfiguration](#fernkonfiguration)).
 - **Log-Suche über alle Geräte**, z. B. nach „Reset reason“, „Exception“ oder nur Warnungen und Fehler
 - **Login nur mit Passkey** (Face ID, Touch ID, Windows Hello, Sicherheitsschlüssel). Es gibt einen Benutzer mit beliebig vielen Passkeys.
 - **Übergabe-Code mit QR-Code:** Auf einem angemeldeten Gerät einen Code erzeugen und auf dem neuen Gerät (z. B. Handy) scannen oder eingeben, um dort einen Passkey anzulegen. Der Code ist einmal gültig, 15 Minuten lang.
@@ -35,6 +36,7 @@ Browser ──HTTPS + Passkey──▶ nginx :443 (Let's Encrypt) ──▶ App 
 | Geräte-Endpunkt (offen), Aufräumen | `src/device.ts` |
 | Passkeys (WebAuthn), Sitzungen, Einrichtungs-/Übergabe-Codes | `src/auth.ts` |
 | Portal-API | `src/admin.ts` |
+| Regeln für fernänderbare Uhr-Einstellungen | `src/clockconfig.ts` |
 | Statische Dateien mit den Headern aus `public/_headers` | `src/static.ts` |
 | Befehle für den Betreiber (Einrichtungs-Code, API-Schlüssel) | `src/cli.ts` |
 | OpenAPI-Beschreibung | `src/openapi.ts` |
@@ -48,20 +50,30 @@ Browser ──HTTPS + Passkey──▶ nginx :443 (Let's Encrypt) ──▶ App 
 
 - Die Uhr schickt ihre ID (`gc-` + Chip-ID) und einen zufälligen Geräteschlüssel. Das Portal bindet den Schlüssel bei der ersten Meldung an die ID (*trust on first use*). Danach werden andere Schlüssel für dieselbe ID abgelehnt. Wird das Gerät im Portal gelöscht, meldet sich die Uhr neu an.
 - Die Log-Zeilen tragen Boot-ID und Sequenznummer. Doppelt gesendete Zeilen werden ignoriert. Die Zeilen einer Meldung werden zusammen als eine Datenbankzeile gespeichert.
-- Schutz: höchstens eine Meldung alle 5 s pro Gerät, 32 KB pro Anfrage, 100 Log-Zeilen pro Meldung, `MAX_DEVICES` Geräte. Felder, die nach Passwort, Token oder Schlüssel aussehen, werden in der Konfiguration zusätzlich maskiert.
+- Schutz: höchstens eine Meldung alle 2 s pro Gerät, 32 KB pro Anfrage, 100 Log-Zeilen pro Meldung, `MAX_DEVICES` Geräte. Felder, die nach Passwort, Token oder Schlüssel aussehen, werden in der Konfiguration zusätzlich maskiert.
 - **HTTP statt HTTPS** nur für diesen Endpunkt: Auf dem ESP8266 passt eine TLS-Bibliothek nicht neben ein OTA-Update. Die Uhr sendet keine Passwörter. Alles andere (Portal, Passkeys, Sitzungs-Cookie) wird auf HTTPS umgeleitet und ist mit HSTS geschützt.
 
 > Der DNS-Eintrag darf **nicht über den Cloudflare-Proxy** laufen (graue Wolke): Mit „Always Use HTTPS“ in der Zone würde Cloudflare die Uhren auf HTTPS umleiten. nginx reicht nur die Geräte-Pfade per HTTP durch und leitet alles andere auf HTTPS um; die App tut dasselbe, sobald `ORIGIN` mit `https://` beginnt.
+
+### Fernkonfiguration
+
+Die Uhren sprechen reines HTTP. Damit niemand auf dem Weg eine Einstellung unterschieben kann, ist jede Änderung signiert:
+
+1. Eine Uhr ohne Schlüssel meldet `"remote_config": {"key": false}`. Das Portal schickt ihr einmal einen zufälligen Schlüssel (`config_key`). Eine Uhr, die schon einen hat, nimmt keinen anderen an (*trust on first use*). Ändert man auf der Uhr die Portal-Adresse, löscht sie ihren Schlüssel.
+2. Eine im Portal eingestellte Änderung geht mit der nächsten Antwort als `config_set: {rev, data, mac}` hinaus, `mac` = HMAC-SHA256(Schlüssel, `<id>\n<rev>\n<data>`). Die Uhr übernimmt sie nur mit gültiger Signatur und einer höheren Revision als der zuletzt übernommenen (kein Wiedereinspielen alter Änderungen).
+3. Die Uhr prüft die Werte mit denselben Regeln wie ihre eigene Weboberfläche (`POST /api/v1/clock/config`), speichert und meldet sich nach 3 s mit `rev` und `result`. Das Portal zeigt „übernommen“ oder den Fehler.
+
+Noch nicht abgeholte Änderungen werden zusammengeführt und lassen sich zurückziehen. Mit „Config neu anfordern“ schickt die Uhr ihre Konfiguration bei der nächsten Meldung; das passiert auch automatisch, wenn das Portal keine hat (z. B. nach dem Löschen eines Geräts).
 
 ## Last
 
 | | pro Meldung | 5 Uhren pro Tag |
 |---|---|---|
-| HTTP-Anfragen | 1 | ca. 500 |
-| Datenbank gelesen | 1 Zeile (das Gerät) | ca. 500 |
-| Datenbank geschrieben | 1 Zeile, mit Log-Zeilen 2 (Gerät, Log-Block) | ca. 600 |
+| HTTP-Anfragen | 1 | ca. 7 200 |
+| Datenbank gelesen | 1 Zeile (das Gerät) | ca. 7 200 |
+| Datenbank geschrieben | 1–3 Zeilen (Gerät, Fernkonfiguration, Log-Block) | ca. 15 000 |
 
-- Die Uhren melden sich alle 15 Minuten (`CHECKIN_INTERVAL_S`). INFO-Zeilen warten auf diese Meldung, nur Warnungen und Fehler werden nach einer Minute geschickt (`LOG_INTERVAL_S`).
+- Die Uhren melden sich jede Minute (`CHECKIN_INTERVAL_S`, das Portal schickt den Wert in jeder Antwort mit). INFO-Zeilen und Konfigurationsänderungen warten auf diese Meldung, Warnungen und Fehler werden nach 15 s geschickt (`LOG_INTERVAL_S`). Eine Meldung dauert auf der Uhr 0,15–0,2 s.
 - Der Verlauf für die Diagramme steckt als kurzes JSON in der Gerätezeile, die Warnungen der letzten 24 h als Zähler. Die Geräteliste liest so nur eine Zeile pro Gerät.
 - Die Oberfläche aktualisiert sich nur, solange der Tab sichtbar ist.
 

@@ -247,7 +247,9 @@ async function viewDevices() {
         }
         table.replaceChildren(...devices.map((d) => h("tr", { class: "click", onclick: () => (location.hash = `#/device/${d.id}`) },
             h("td", {}, h("span", { class: `dot ${online(d) ? "on" : "off"}`, title: online(d) ? "online" : "offline" })),
-            h("td", {}, h("a", { href: `#/device/${d.id}` }, d.name || d.id), d.name ? h("div", { class: "muted small" }, d.id) : null),
+            h("td", {}, h("a", { href: `#/device/${d.id}` }, d.name || d.id),
+                d.config_pending_set ? h("span", { class: "badge", title: "Konfigurationsänderung wartet auf die Uhr" }, "Änderung offen") : null,
+                d.name ? h("div", { class: "muted small" }, d.id) : null),
             h("td", { class: "mono small" }, d.fw || "–"),
             h("td", { class: "mono small" }, d.ip || "–", h("div", { class: "muted small" }, d.public_ip || "")),
             h("td", {}, d.ssid || "–", d.rssi !== null ? h("span", { class: "muted small" }, ` ${d.rssi} dBm`) : null),
@@ -277,6 +279,131 @@ function sparkline(points, key, label, fmt) {
     return h("div", { class: "spark" }, h("div", { class: "small" }, h("strong", {}, label), h("span", { class: "muted" }, ` ${fmt(min)} – ${fmt(max)} (48 h)`)), svg);
 }
 
+// ---------- remote configuration ----------
+
+// same list as the clock's own web UI (data/web/js/clockHandler.js in the firmware)
+const TIMEZONES = [
+    ["Europe/Vienna", "CET-1CEST,M3.5.0,M10.5.0/3"], ["Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"],
+    ["Europe/Zurich", "CET-1CEST,M3.5.0,M10.5.0/3"], ["Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"],
+    ["Europe/Rome", "CET-1CEST,M3.5.0,M10.5.0/3"], ["Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"],
+    ["Europe/Lisbon", "WET0WEST,M3.5.0/1,M10.5.0"], ["Europe/Helsinki", "EET-2EEST,M3.5.0/3,M10.5.0/4"],
+    ["Europe/Istanbul", "<+03>-3"], ["UTC", "UTC0"], ["America/New_York", "EST5EDT,M3.2.0,M11.1.0"],
+    ["America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0"], ["Asia/Tokyo", "JST-9"],
+    ["Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"],
+];
+const PAGES = ["Uhr", "Datum", "Countdown"];
+const COLOR_MODES = [["0", "feste Farbe"], ["1", "Verlauf mit den Sekunden"], ["2", "rotierend"]];
+
+/** status of remote configuration for a device (text + css class) */
+function configStatus(d) {
+    if (!d.remote_config) return ["Die Firmware dieser Uhr kann noch nicht vom Portal aus eingestellt werden.", "muted"];
+    if (d.config_pending) {
+        if (d.config_result && d.config_result.startsWith("error")) {
+            return [`Änderung ${d.config_rev} von der Uhr abgelehnt: ${d.config_result}`, "lv-error"];
+        }
+        return [`Änderung ${d.config_rev} wartet auf die Uhr (eingestellt ${fmtAgo(d.config_requested_at)}). Sie holt sie mit der nächsten Meldung ab.`, "lv-warn"];
+    }
+    if (d.config_applied_at) {
+        const ok = !d.config_result || d.config_result === "ok";
+        return ok ? [`Änderung ${d.config_rev} übernommen ${fmtAgo(d.config_applied_at)}.`, "ok-text"]
+            : [`Änderung ${d.config_rev} nicht übernommen: ${d.config_result}`, "lv-error"];
+    }
+    return ["Noch keine Änderung vom Portal aus.", "muted"];
+}
+
+function configEditor(d, onQueued) {
+    const cfg = { ...(d.config || {}), ...(d.config_pending || {}) };
+    const field = (label, input, hint) => h("label", { class: "field" }, h("span", {}, label), input, hint ? h("span", { class: "muted small" }, hint) : null);
+    const num = (value, min, max) => h("input", { type: "number", min: String(min), max: String(max), step: "1", value: value ?? "" });
+    const check = (value) => h("input", { type: "checkbox", checked: !!value });
+
+    const tz = h("select", {}, ...TIMEZONES.map(([n]) => h("option", { value: n }, n)));
+    if (cfg.tz_name && !TIMEZONES.some(([n]) => n === cfg.tz_name)) tz.prepend(h("option", { value: cfg.tz_name }, `${cfg.tz_name} (eigene)`));
+    tz.value = cfg.tz_name || "Europe/Vienna";
+    const ntp1 = h("input", { value: cfg.ntp_server || "", maxlength: "63" });
+    const ntp2 = h("input", { value: cfg.ntp_server2 || "", maxlength: "63", placeholder: "keiner" });
+
+    const durations = cfg.page_durations || [10, 10, 10];
+    const colors = cfg.colors || PAGES.map(() => ({ mode: 0, color: "#FFFFFF" }));
+    const pageRows = PAGES.map((name, i) => {
+        const on = check(((cfg.pages ?? 7) >> i) & 1);
+        const secs = num(durations[i], 3, 3600);
+        const mode = h("select", {}, ...COLOR_MODES.map(([v, t]) => h("option", { value: v }, t)));
+        mode.value = String(colors[i]?.mode ?? 0);
+        const color = h("input", { type: "color", value: (colors[i]?.color || "#FFFFFF").toLowerCase() });
+        return { name, on, secs, mode, color };
+    });
+    const showSeconds = check(cfg.clock_show_seconds);
+    const blinkColon = check(cfg.clock_blink_colon);
+    const secondsBar = check(cfg.clock_seconds_bar);
+    const rotate = num(cfg.color_rotate_seconds ?? 60, 2, 3600);
+    const target = h("input", { type: "datetime-local", value: cfg.countdown_target || "" });
+    const title = h("input", { value: cfg.countdown_title || "", maxlength: "24" });
+    const all = h("input", { type: "checkbox" });
+    const msg = h("span", { class: "small" });
+    const send = h("button", { class: "primary" }, "An Uhr senden");
+
+    function collect() {
+        const tzPosix = (TIMEZONES.find(([n]) => n === tz.value) || [null, cfg.timezone])[1];
+        return {
+            tz_name: tz.value, timezone: tzPosix, ntp_server: ntp1.value.trim(), ntp_server2: ntp2.value.trim(),
+            pages: pageRows.reduce((m, r, i) => m | (r.on.checked ? 1 << i : 0), 0),
+            page_durations: pageRows.map((r) => Number(r.secs.value)),
+            clock_show_seconds: showSeconds.checked, clock_blink_colon: blinkColon.checked, clock_seconds_bar: secondsBar.checked,
+            color_rotate_seconds: Number(rotate.value),
+            colors: pageRows.map((r) => ({ mode: Number(r.mode.value), color: r.color.value.toUpperCase() })),
+            countdown_target: target.value.slice(0, 16), countdown_title: title.value,
+        };
+    }
+    // only what differs from the clock's reported configuration (and from a change still waiting)
+    function changes() {
+        const now = collect();
+        const base = d.config || {};
+        const out = {};
+        for (const [k, v] of Object.entries(now)) {
+            if (JSON.stringify(v) !== JSON.stringify(base[k]) || (d.config_pending && k in d.config_pending)) out[k] = v;
+        }
+        return out;
+    }
+    send.addEventListener("click", async () => {
+        const settings = changes();
+        if (Object.keys(settings).length === 0) { msg.className = "small muted"; msg.textContent = "Keine Änderung."; return; }
+        if (all.checked && !confirm(`Diese Einstellungen (${Object.keys(settings).join(", ")}) an alle Uhren senden?`)) return;
+        send.disabled = true;
+        try {
+            if (all.checked) {
+                const res = await api("/api/admin/config", { method: "PUT", body: { devices: "all", settings } });
+                msg.className = res.failed.length ? "small lv-error" : "small ok-text";
+                msg.textContent = `Für ${res.queued.length} Uhren eingestellt.` + (res.failed.length ? ` Fehler: ${res.failed.map((f) => `${f.id}: ${f.error}`).join("; ")}` : "");
+            } else {
+                const res = await api(`/api/admin/devices/${encodeURIComponent(d.id)}/config`, { method: "PUT", body: settings });
+                msg.className = "small ok-text";
+                msg.textContent = `Änderung ${res.rev} eingestellt.`;
+            }
+            await onQueued();
+        } catch (e) {
+            msg.className = "small lv-error";
+            msg.textContent = e.message;
+        } finally {
+            send.disabled = false;
+        }
+    });
+
+    return h("div", { class: "stack" },
+        h("div", { class: "form-grid" },
+            field("Zeitzone", tz), field("NTP-Server", ntp1), field("NTP-Server 2", ntp2),
+            field("Countdown-Ziel", target, "leer = kein Countdown"), field("Countdown-Titel", title, "max. 24 Zeichen")),
+        h("div", { class: "table-wrap" }, h("table", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "Seite"), h("th", {}, "aktiv"), h("th", {}, "Sekunden"), h("th", {}, "Farbe"), h("th", {}, ""))),
+            h("tbody", {}, ...pageRows.map((r) => h("tr", {},
+                h("td", {}, r.name), h("td", {}, r.on), h("td", {}, r.secs), h("td", {}, r.mode), h("td", {}, r.color)))))),
+        h("div", { class: "row" },
+            h("label", {}, showSeconds, " Sekunden anzeigen"), h("label", {}, blinkColon, " Doppelpunkt blinkt"),
+            h("label", {}, secondsBar, " Sekundenbalken"),
+            h("label", {}, "Farbwechsel alle ", rotate, " s")),
+        h("div", { class: "row" }, send, h("label", {}, all, " an alle Uhren senden"), msg));
+}
+
 async function viewDevice(id) {
     const data = await api(`/api/admin/devices/${encodeURIComponent(id)}`);
     const d = data.device;
@@ -296,6 +423,41 @@ async function viewDevice(id) {
     });
 
     const kv = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+
+    const statusLine = h("p", { class: "small" });
+    const reported = h("span", { class: "muted small" });
+    const rawConfig = h("pre", { class: "config" });
+    const cancel = h("button", { class: "small" }, "Änderung zurückziehen");
+    const refresh = h("button", { class: "small" }, "Config neu anfordern");
+    function showConfigState(dev) {
+        const [text, cls] = configStatus(dev);
+        statusLine.className = `small ${cls}`;
+        statusLine.textContent = text;
+        cancel.hidden = !dev.config_pending;
+        reported.textContent = dev.config_wanted ? "von der Uhr angefordert …"
+            : `gemeldet ${fmtAgo(dev.config_reported_at)} · ohne Passwörter / Token`;
+        rawConfig.textContent = JSON.stringify(dev.config, null, 2);
+    }
+    async function reloadDevice() {
+        const fresh = await api(`/api/admin/devices/${encodeURIComponent(id)}`);
+        showConfigState(fresh.device);
+        return fresh.device;
+    }
+    cancel.addEventListener("click", async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(id)}/config`, { method: "DELETE" });
+        await reloadDevice();
+    });
+    refresh.addEventListener("click", async () => {
+        await api(`/api/admin/devices/${encodeURIComponent(id)}/config/refresh`, { method: "POST" });
+        await reloadDevice();
+    });
+    showConfigState(d);
+    const configCard = h("div", { class: "card" },
+        h("div", { class: "row between" }, h("h2", {}, "Konfiguration"), h("div", { class: "row" }, reported, refresh)),
+        h("div", { class: "row between" }, statusLine, cancel),
+        d.remote_config ? configEditor(d, reloadDevice) : null,
+        h("details", {}, h("summary", { class: "small muted" }, "Gemeldete Konfiguration (Rohdaten)"), rawConfig));
+
     const logBox = h("pre", { class: "logs" });
     const follow = h("input", { type: "checkbox", id: "follow", checked: true });
     let lastId = 0;
@@ -352,9 +514,7 @@ async function viewDevice(id) {
                 sparkline(data.history, "uptime_s", "Uptime", fmtUptime),
                 h("h2", {}, "Name & Notizen"),
                 h("div", { class: "stack" }, name, notes, h("div", { class: "row" }, save, saveMsg)))),
-        h("div", { class: "card" },
-            h("div", { class: "row between" }, h("h2", {}, "Konfiguration"), h("span", { class: "muted small" }, "ohne Passwörter / Token")),
-            h("pre", { class: "config" }, JSON.stringify(d.config, null, 2))),
+        configCard,
         h("div", { class: "card" },
             h("div", { class: "row between" },
                 h("h2", {}, "Log"),
@@ -367,7 +527,7 @@ async function viewDevice(id) {
     ));
     await loadLogs();
     logBox.scrollTop = logBox.scrollHeight;
-    autoRefresh(loadLogs, 20000);
+    autoRefresh(async () => { await loadLogs(); await reloadDevice(); }, 20000);
 }
 
 // ---------- views: fleet logs ----------
