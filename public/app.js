@@ -264,20 +264,147 @@ async function viewDevices() {
     autoRefresh(load, 30000);
 }
 
-function sparkline(points, key, label, fmt) {
-    const values = points.map((p) => p[key]).filter((v) => typeof v === "number");
-    if (values.length < 2) return h("div", { class: "spark muted small" }, `${label}: zu wenig Daten`);
-    const min = Math.min(...values), max = Math.max(...values);
-    const w = 300, hgt = 48, span = max - min || 1;
-    const d = values.map((v, i) => `${i === 0 ? "M" : "L"}${((i / (values.length - 1)) * w).toFixed(1)},${(hgt - ((v - min) / span) * (hgt - 4) - 2).toFixed(1)}`).join(" ");
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", `0 0 ${w} ${hgt}`);
-    svg.setAttribute("preserveAspectRatio", "none");
-    svg.setAttribute("class", "spark-svg");
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", d);
-    svg.append(path);
-    return h("div", { class: "spark" }, h("div", { class: "small" }, h("strong", {}, label), h("span", { class: "muted" }, ` ${fmt(min)} – ${fmt(max)} (48 h)`)), svg);
+// ---------- history charts ----------
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const WEEKDAYS = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
+const pad2 = (n) => String(n).padStart(2, "0");
+const fmtClock = (ms) => { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const fmtWhen = (ms) => { const d = new Date(ms); return `${WEEKDAYS[d.getDay()]} ${d.getDate()}.${d.getMonth() + 1}., ${fmtClock(ms)}`; };
+
+function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+}
+
+/** round tick values: about `count` steps of 1, 2, 2.5 or 5 x 10^n covering [min, max] */
+function niceTicks(min, max, count = 3) {
+    if (min === max) { min -= 1; max += 1; }
+    const raw = (max - min) / count;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+    const lo = Math.floor(min / step) * step, hi = Math.ceil(max / step) * step;
+    const ticks = [];
+    for (let v = lo; v <= hi + step / 2; v += step) ticks.push(Number(v.toFixed(6)));
+    return ticks;
+}
+
+/**
+ * Line chart of one value over time (48 h of check-in history): y axis with units, time axis (weekday at
+ * midnight), gaps where the clock did not report, crosshair + tooltip on hover and keyboard (arrow keys).
+ * `fmt` formats the exact value in the tooltip. `axis(max)` returns the axis unit for the value range:
+ * {unit, suffix} - ticks are round numbers in that unit (KB, hours, days), not in raw bytes or seconds.
+ */
+function historyChart(label, key, fmt, axis) {
+    const H = 110, M = { top: 8, right: 10, bottom: 20, left: 58 };
+    const title = h("strong", {}, label);
+    const current = h("span", { class: "muted" });
+    const plot = h("div", { class: "chart-plot" });
+    const tip = h("div", { class: "chart-tip", role: "status" });
+    const wrap = h("div", { class: "chart" }, h("div", { class: "small" }, title, current), plot);
+    let points = [];
+    let lastWidth = 0;
+
+    function render() {
+        const width = plot.clientWidth;
+        lastWidth = width;
+        plot.replaceChildren();
+        if (width === 0) return; // not on screen yet: the resize observer renders it
+        if (points.length < 2) {
+            plot.append(h("div", { class: "muted small" }, "zu wenig Daten"));
+            return;
+        }
+        const t0 = points[0].at, t1 = points[points.length - 1].at;
+        const values = points.map((p) => p.v);
+        const { unit, suffix } = axis(Math.max(...values.map(Math.abs)));
+        const ticks = niceTicks(Math.min(...values) / unit, Math.max(...values) / unit).map((t) => t * unit);
+        const y0 = ticks[0], y1 = ticks[ticks.length - 1];
+        const iw = width - M.left - M.right, ih = H - M.top - M.bottom;
+        const x = (t) => M.left + ((t - t0) / Math.max(t1 - t0, 1)) * iw;
+        const y = (v) => M.top + ih - ((v - y0) / (y1 - y0)) * ih;
+
+        const svg = svgEl("svg", { width, height: H, viewBox: `0 0 ${width} ${H}`, class: "chart-svg", tabindex: 0,
+            "aria-label": `${label}, Verlauf ${fmtWhen(t0)} bis ${fmtWhen(t1)}` });
+        // y axis: gridlines + labels
+        for (const v of ticks) {
+            svg.append(svgEl("line", { x1: M.left, x2: width - M.right, y1: y(v), y2: y(v), class: "chart-grid" }));
+            const t = svgEl("text", { x: M.left - 6, y: y(v) + 4, "text-anchor": "end", class: "chart-label" });
+            t.textContent = `${Number((v / unit).toFixed(2))} ${suffix}`;
+            svg.append(t);
+        }
+        // time axis: every 6 h (12 h when narrow), the weekday at midnight
+        const stepH = iw < 420 ? 12 : 6;
+        const first = new Date(t0);
+        first.setMinutes(0, 0, 0);
+        while (first.getTime() < t0 || first.getHours() % stepH !== 0) first.setHours(first.getHours() + 1);
+        for (let t = first.getTime(); t <= t1; t += stepH * 3600 * 1000) {
+            const d = new Date(t);
+            const lbl = svgEl("text", { x: x(t), y: H - 5, "text-anchor": "middle", class: "chart-label" });
+            lbl.textContent = d.getHours() === 0 ? WEEKDAYS[d.getDay()] : fmtClock(t);
+            svg.append(svgEl("line", { x1: x(t), x2: x(t), y1: M.top + ih, y2: M.top + ih + 3, class: "chart-grid" }), lbl);
+        }
+        // the line, broken where the clock did not report for a while
+        const gaps = points.slice(1).map((p, i) => p.at - points[i].at).sort((a, b) => a - b);
+        const maxGap = Math.max(3 * (gaps[Math.floor(gaps.length / 2)] || 0), 20 * 60 * 1000);
+        let d = "";
+        points.forEach((p, i) => {
+            const jump = i === 0 || p.at - points[i - 1].at > maxGap;
+            d += `${jump ? "M" : "L"}${x(p.at).toFixed(1)},${y(p.v).toFixed(1)}`;
+        });
+        svg.append(svgEl("path", { d, class: "chart-line" }));
+
+        // hover layer: crosshair snaps to the nearest check-in
+        const cross = svgEl("line", { y1: M.top, y2: M.top + ih, class: "chart-cross" });
+        const dot = svgEl("circle", { r: 4, class: "chart-dot" });
+        const hover = svgEl("g", { class: "chart-hover" });
+        hover.append(cross, dot);
+        hover.setAttribute("visibility", "hidden");
+        const hit = svgEl("rect", { x: M.left, y: 0, width: iw, height: H, class: "chart-hit" });
+        svg.append(hover, hit);
+        let idx = points.length - 1;
+        function show(i) {
+            idx = Math.max(0, Math.min(points.length - 1, i));
+            const p = points[idx], px = x(p.at), py = y(p.v);
+            cross.setAttribute("x1", px); cross.setAttribute("x2", px);
+            dot.setAttribute("cx", px); dot.setAttribute("cy", py);
+            hover.setAttribute("visibility", "visible");
+            tip.replaceChildren(h("strong", {}, fmt(p.v)), h("span", { class: "muted" }, fmtWhen(p.at)));
+            tip.hidden = false;
+            const tw = tip.offsetWidth;
+            tip.style.transform = `translate(${Math.round(Math.min(Math.max(px - tw / 2, 0), width - tw))}px, 0)`;
+        }
+        function hide() { hover.setAttribute("visibility", "hidden"); tip.hidden = true; }
+        function nearest(clientX) {
+            const t = t0 + ((clientX - svg.getBoundingClientRect().left - M.left) / iw) * (t1 - t0);
+            let lo = 0, hi = points.length - 1;
+            while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (points[mid].at < t) lo = mid; else hi = mid; }
+            return t - points[lo].at <= points[hi].at - t ? lo : hi;
+        }
+        hit.addEventListener("pointermove", (e) => show(nearest(e.clientX)));
+        hit.addEventListener("pointerdown", (e) => show(nearest(e.clientX)));
+        hit.addEventListener("pointerleave", hide);
+        svg.addEventListener("focus", () => show(idx));
+        svg.addEventListener("blur", hide);
+        svg.addEventListener("keydown", (e) => {
+            const move = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[e.key];
+            if (move === undefined) return;
+            e.preventDefault();
+            show(Number.isFinite(move) ? idx + move : move < 0 ? 0 : points.length - 1);
+        });
+        tip.hidden = true;
+        plot.append(svg, tip);
+    }
+
+    new ResizeObserver(() => { if (plot.clientWidth !== lastWidth) render(); }).observe(plot);
+    return {
+        el: wrap,
+        update(history) {
+            points = history.filter((p) => typeof p[key] === "number").map((p) => ({ at: p.at, v: p[key] }));
+            current.textContent = points.length ? ` aktuell ${fmt(points[points.length - 1].v)}` : "";
+            render();
+        },
+    };
 }
 
 // ---------- locate ----------
@@ -471,6 +598,13 @@ async function viewDevice(id) {
     });
 
     const kv = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+    const charts = [
+        historyChart("Heap frei", "free_heap", fmtBytes, () => ({ unit: 1024, suffix: "KB" })),
+        historyChart("WLAN-Signal", "rssi", (v) => `${v} dBm`, () => ({ unit: 1, suffix: "dBm" })),
+        historyChart("Uptime", "uptime_s", fmtUptime,
+            (max) => (max >= 2 * 86400 ? { unit: 86400, suffix: "d" } : max >= 2 * 3600 ? { unit: 3600, suffix: "h" } : { unit: 60, suffix: "min" })),
+    ];
+    const updateCharts = (history) => charts.forEach((c) => c.update(history));
 
     const statusLine = h("p", { class: "small" });
     const reported = h("span", { class: "muted small" });
@@ -490,6 +624,7 @@ async function viewDevice(id) {
         const fresh = await api(`/api/admin/devices/${encodeURIComponent(id)}`);
         showConfigState(fresh.device);
         locateUi.show(fresh.device);
+        updateCharts(fresh.history);
         return fresh.device;
     }
     const locateUi = locateControl(id, async () => (await api(`/api/admin/devices/${encodeURIComponent(id)}`)).device);
@@ -561,9 +696,7 @@ async function viewDevice(id) {
                     kv("Erstmals gesehen", fmtDate(d.first_seen)), kv("Meldungen", String(d.checkins)))),
             h("div", { class: "card" },
                 h("h2", {}, "Verlauf"),
-                sparkline(data.history, "free_heap", "Heap frei", fmtBytes),
-                sparkline(data.history, "rssi", "WLAN-Signal", (v) => `${v} dBm`),
-                sparkline(data.history, "uptime_s", "Uptime", fmtUptime),
+                ...charts.map((c) => c.el),
                 h("h2", {}, "Name & Notizen"),
                 h("div", { class: "stack" }, name, notes, h("div", { class: "row" }, save, saveMsg)))),
         configCard,
@@ -577,6 +710,7 @@ async function viewDevice(id) {
             logBox),
         h("div", { class: "row" }, del),
     ));
+    updateCharts(data.history);
     await loadLogs();
     logBox.scrollTop = logBox.scrollHeight;
     autoRefresh(async () => { await loadLogs(); await reloadDevice(); }, 10000);
