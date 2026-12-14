@@ -6,3 +6,4 @@ data/
 *.log
 .portal-api-key
 docker-compose.override.yml
+backups/
