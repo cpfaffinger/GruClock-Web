@@ -51,7 +51,7 @@ async function addKey(scope: "read" | "write") {
 
 beforeAll(async () => {
     db = new Database(await pgliteDriver());
-    expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual(["0001_init.sql", "0002_remote_config.sql"]);
+    expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual(["0001_init.sql", "0002_remote_config.sql", "0003_locate.sql"]);
     expect(await migrate(db, resolve(__dirname, "../migrations"))).toEqual([]);
     env = loadEnv(db, staticAssets(resolve(__dirname, "../public")), {
         ORIGIN,
@@ -302,6 +302,65 @@ describe("remote configuration", () => {
         expect(some.ok).toBe(false);
         expect(some.failed[0].id).toBe("gc-179f08");
         expect((await put("/api/admin/config", { devices: "some", settings: { pages: 7 } })).status).toBe(400);
+    });
+});
+
+describe("locate", () => {
+    const ID = "gc-dddddd";
+    const post = (body: unknown, id = ID, key = writeKey) =>
+        api(`/api/admin/devices/${id}/locate`, key, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+    async function report(locate_s: number | undefined) {
+        await db.prepare("UPDATE devices SET last_seen = last_seen - 60000 WHERE id = ?").bind(ID).run();
+        const res = await checkin({ id: ID, key: KEY, boot_id: "d1", ...STATE, config: {}, locate_s });
+        expect(res.status).toBe(200);
+        return (await res.json()) as Record<string, any>;
+    }
+
+    it("refuses clocks whose firmware cannot locate", async () => {
+        expect((await post({ seconds: 60 }, "gc-179f08")).status).toBe(409);
+        expect((await post({ seconds: 60 }, "gc-404040")).status).toBe(404);
+    });
+
+    it("tells a capable clock nothing to do until asked", async () => {
+        const body = await report(0);
+        expect(body.locate_s).toBe(0);
+        expect(body.interval_s).toBe(60);
+    });
+
+    it("validates and needs a write key", async () => {
+        expect((await post({ seconds: 60 }, ID, readKey)).status).toBe(403);
+        expect((await post({ seconds: 3601 })).status).toBe(400);
+        expect((await post({ seconds: -1 })).status).toBe(400);
+        expect((await post({ seconds: "5" })).status).toBe(400);
+    });
+
+    it("locates with the next check-in and polls faster while located", async () => {
+        expect((await post({})).status).toBe(200); // default 300 s
+        const body = await report(0);
+        expect(body.locate_s).toBeGreaterThan(290);
+        expect(body.locate_s).toBeLessThanOrEqual(300);
+        expect(body.interval_s).toBe(10);
+        await report(297);
+        const detail = (await (await api(`/api/admin/devices/${ID}`)).json()) as { device: Record<string, any> };
+        expect(detail.device.locate_s).toBe(297);
+        expect(detail.device.locate_until).toBeGreaterThan(Date.now());
+        const { devices } = (await (await api("/api/admin/devices")).json()) as { devices: Record<string, any>[] };
+        expect(devices.find((d) => d.id === ID)?.locate_s).toBe(297);
+    });
+
+    it("switches off again", async () => {
+        expect((await post({ seconds: 0 })).status).toBe(200);
+        const body = await report(280);
+        expect(body.locate_s).toBe(0);
+        expect(body.interval_s).toBe(60);
+        // old firmware without locate_s gets no locate field
+        await db.prepare("UPDATE devices SET last_seen = last_seen - 60000 WHERE id = 'gc-179f08'").run();
+        const old = (await (await checkin({ id: "gc-179f08", key: KEY, boot_id: "a1", ...STATE })).json()) as Record<string, unknown>;
+        expect(old.locate_s).toBeUndefined();
     });
 });
 

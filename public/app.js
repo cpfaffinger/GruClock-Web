@@ -249,6 +249,7 @@ async function viewDevices() {
             h("td", {}, h("span", { class: `dot ${online(d) ? "on" : "off"}`, title: online(d) ? "online" : "offline" })),
             h("td", {}, h("a", { href: `#/device/${d.id}` }, d.name || d.id),
                 d.config_pending_set ? h("span", { class: "badge", title: "Konfigurationsänderung wartet auf die Uhr" }, "Änderung offen") : null,
+                locating(d) ? h("span", { class: "badge locate", title: "Die Uhr zeigt ihren Locate-Bildschirm" }, "leuchtet") : null,
                 d.name ? h("div", { class: "muted small" }, d.id) : null),
             h("td", { class: "mono small" }, d.fw || "–"),
             h("td", { class: "mono small" }, d.ip || "–", h("div", { class: "muted small" }, d.public_ip || "")),
@@ -277,6 +278,53 @@ function sparkline(points, key, label, fmt) {
     path.setAttribute("d", d);
     svg.append(path);
     return h("div", { class: "spark" }, h("div", { class: "small" }, h("strong", {}, label), h("span", { class: "muted" }, ` ${fmt(min)} – ${fmt(max)} (48 h)`)), svg);
+}
+
+// ---------- locate ----------
+
+const locateWanted = (d) => d.locate_until > Date.now();
+// the clock reported its locate screen and that report is still current
+const locating = (d) => d.locate_s > 0 && Date.now() - d.last_seen < d.locate_s * 1000;
+
+function locateControl(id, reload) {
+    const button = h("button", {});
+    const duration = h("select", { title: "Dauer" },
+        h("option", { value: "300" }, "5 min"), h("option", { value: "900" }, "15 min"), h("option", { value: "3600" }, "60 min"));
+    const msg = h("span", { class: "small muted" });
+    const wrap = h("div", { class: "row locate-control" }, button, duration, msg);
+    let current = null;
+
+    function show(d) {
+        current = d;
+        wrap.hidden = d.locate_s === null || d.locate_s === undefined;
+        const wanted = locateWanted(d);
+        button.textContent = wanted ? "Finden beenden" : "Uhr finden";
+        button.className = wanted ? "locating" : "primary";
+        duration.hidden = wanted;
+        if (wanted && locating(d)) {
+            msg.textContent = `leuchtet · noch ${Math.max(1, Math.ceil((d.locate_until - Date.now()) / 60000))} min`;
+        } else if (wanted) {
+            const eta = Math.round((d.last_seen + (d.interval_s || 60) * 1000 - Date.now()) / 1000);
+            msg.textContent = eta > 0 ? `startet mit der nächsten Meldung (in etwa ${eta} s)` : "startet mit der nächsten Meldung";
+        } else if (locating(d)) {
+            msg.textContent = "leuchtet noch (an der Uhr gestartet oder geht mit der nächsten Meldung aus)";
+        } else {
+            msg.textContent = "";
+        }
+    }
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+            const seconds = current && locateWanted(current) ? 0 : Number(duration.value);
+            await api(`/api/admin/devices/${encodeURIComponent(id)}/locate`, { method: "POST", body: { seconds } });
+            show(await reload());
+        } catch (e) {
+            msg.textContent = e.message;
+        } finally {
+            button.disabled = false;
+        }
+    });
+    return { el: wrap, show };
 }
 
 // ---------- remote configuration ----------
@@ -441,8 +489,11 @@ async function viewDevice(id) {
     async function reloadDevice() {
         const fresh = await api(`/api/admin/devices/${encodeURIComponent(id)}`);
         showConfigState(fresh.device);
+        locateUi.show(fresh.device);
         return fresh.device;
     }
+    const locateUi = locateControl(id, async () => (await api(`/api/admin/devices/${encodeURIComponent(id)}`)).device);
+    locateUi.show(d);
     cancel.addEventListener("click", async () => {
         await api(`/api/admin/devices/${encodeURIComponent(id)}/config`, { method: "DELETE" });
         await reloadDevice();
@@ -496,6 +547,7 @@ async function viewDevice(id) {
         h("div", { class: "row between" },
             h("h1", {}, h("span", { class: `dot ${online(d) ? "on" : "off"}` }), " ", d.name || d.id),
             h("span", { class: "muted" }, `zuletzt ${fmtAgo(d.last_seen)}`)),
+        locateUi.el,
         h("div", { class: "grid" },
             h("div", { class: "card" },
                 h("h2", {}, "Status"),
@@ -527,7 +579,7 @@ async function viewDevice(id) {
     ));
     await loadLogs();
     logBox.scrollTop = logBox.scrollHeight;
-    autoRefresh(async () => { await loadLogs(); await reloadDevice(); }, 20000);
+    autoRefresh(async () => { await loadLogs(); await reloadDevice(); }, 10000);
 }
 
 // ---------- views: fleet logs ----------

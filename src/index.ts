@@ -7,7 +7,7 @@ import { handleCheckin } from "./device";
 import { openApiSpec } from "./openapi";
 import { Env, HttpError, json } from "./util";
 
-export const VERSION = "2.1.0";
+export const VERSION = "2.2.0";
 const DEVICE_PATHS = ["/api/v1/device/checkin", "/api/v1/info"];
 
 type Handler = (request: Request, env: Env, param: string) => Promise<Response>;
@@ -54,6 +54,7 @@ route("PUT", "/api/admin/devices/:id/config", (r, e, id) => admin.setDeviceConfi
 route("DELETE", "/api/admin/devices/:id/config", (r, e, id) => admin.cancelDeviceConfig(r, e, id));
 route("POST", "/api/admin/devices/:id/config/refresh", (r, e, id) => admin.requestDeviceConfig(r, e, id));
 route("PUT", "/api/admin/config", (r, e) => admin.setFleetConfig(r, e));
+route("POST", "/api/admin/devices/:id/locate", (r, e, id) => admin.locateDevice(r, e, id));
 route("GET", "/api/admin/devices/:id/logs", (r, e, id) => admin.deviceLogs(r, e, id));
 route("GET", "/api/admin/devices/:id/logs.txt", (r, e, id) => admin.deviceLogsText(r, e, id));
 route("GET", "/api/admin/logs", (r, e) => admin.searchLogs(r, e));

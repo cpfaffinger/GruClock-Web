@@ -13,7 +13,7 @@ const DAY_MS = 86400 * 1000;
 const DEVICE_COLUMNS = `id, name, notes, mac, model, fw, ip, public_ip, ssid, rssi, uptime_s, free_heap, max_block,
     reset_reason, time_valid, interval_s, first_seen, last_seen, boot_seen, checkins, last_warning, remote_config,
     config_rev, config_device_rev, config_result, config_requested_at, config_applied_at, config_reported_at,
-    config_wanted, config_key IS NOT NULL AS config_key_set`;
+    config_wanted, config_key IS NOT NULL AS config_key_set, locate_until, locate_s`;
 
 function parseJson(raw: unknown, fallback: unknown): unknown {
     if (raw === null || raw === undefined) {
@@ -180,6 +180,30 @@ export async function cancelDeviceConfig(request: Request, env: Env, id: string)
         throw new HttpError(404, "device not found");
     }
     return json({ ok: true });
+}
+
+const LOCATE_MAX_S = 3600;
+
+/** locate a clock: {"seconds": 1..3600} (default 300), 0 switches it off */
+export async function locateDevice(request: Request, env: Env, id: string): Promise<Response> {
+    await requireAccess(request, env, "write");
+    const body = await readJson<{ seconds?: unknown }>(request, 1024);
+    const seconds = body.seconds === undefined ? 300 : body.seconds;
+    if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 0 || seconds > LOCATE_MAX_S) {
+        throw new HttpError(400, `seconds: 0 (off) .. ${LOCATE_MAX_S}`);
+    }
+    const row = await env.DB.prepare("SELECT locate_s FROM devices WHERE id = ?")
+        .bind(id)
+        .first<{ locate_s: number | null }>();
+    if (!row) {
+        throw new HttpError(404, "device not found");
+    }
+    if (row.locate_s === null && seconds > 0) {
+        throw new HttpError(409, "the firmware of this clock cannot be located yet");
+    }
+    const until = seconds > 0 ? Date.now() + seconds * 1000 : 0;
+    await env.DB.prepare("UPDATE devices SET locate_until = ? WHERE id = ?").bind(until, id).run();
+    return json({ ok: true, locate_until: until });
 }
 
 /** ask the clock to send its configuration with the next check-in */

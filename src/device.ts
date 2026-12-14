@@ -47,7 +47,11 @@ export interface CheckinBody {
     log_seq?: unknown;
     logs?: unknown;
     remote_config?: unknown;
+    locate_s?: unknown;
 }
+
+/** while a clock is located it checks in this often, so switching it off takes effect quickly */
+const LOCATE_INTERVAL_S = 10;
 
 /** what a clock with remote configuration reports about it */
 interface RemoteState {
@@ -164,6 +168,7 @@ interface ExistingDevice {
     config_rev: number;
     config_reported_at: number;
     config_wanted: boolean;
+    locate_until: number;
 }
 
 export async function handleCheckin(request: Request, env: Env): Promise<Response> {
@@ -180,7 +185,7 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
     const keyHash = await sha256Hex(key);
     const existing = await env.DB.prepare(
         `SELECT key_hash, last_seen, boot_id, log_next, last_warning, warn_window_start, warn_window_count, history,
-                config_key, config_pending, config_rev, config_reported_at, config_wanted
+                config_key, config_pending, config_rev, config_reported_at, config_wanted, locate_until
          FROM devices WHERE id = ?`,
     )
         .bind(id)
@@ -209,7 +214,10 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
         }
     }
 
-    const interval = intVar(env.CHECKIN_INTERVAL_S, 60);
+    // locate (firmware that reports locate_s): seconds the portal still wants the clock to show the locate screen
+    const locateCapable = typeof body.locate_s === "number";
+    const locateLeft = Math.max(0, Math.ceil(((existing?.locate_until ?? 0) - now) / 1000));
+    const interval = Math.min(intVar(env.CHECKIN_INTERVAL_S, 60), locateLeft > 0 ? LOCATE_INTERVAL_S : Infinity);
     // set by the reverse proxy (nginx: proxy_set_header X-Real-IP $remote_addr)
     const publicIp = clip(request.headers.get("X-Real-IP") ?? "", 64);
     const sameBoot = existing !== null && existing.boot_id === bootId;
@@ -330,6 +338,15 @@ export async function handleCheckin(request: Request, env: Env): Promise<Respons
                     config_pending = CASE WHEN config_rev <= ?2 THEN NULL ELSE config_pending END
                  WHERE id = ?1`,
             ).bind(id, remote.rev, issuedKey, appliedResult, remote.resultRev, remote.result, now),
+        );
+    }
+    if (locateCapable) {
+        reply.locate_s = locateLeft;
+        statements.push(
+            env.DB.prepare("UPDATE devices SET locate_s = ? WHERE id = ?").bind(
+                Math.max(0, Math.min(optInt(body.locate_s) ?? 0, 86400)),
+                id,
+            ),
         );
     }
     // ask for the configuration when the portal has none (device re-created) or the operator wants a fresh copy

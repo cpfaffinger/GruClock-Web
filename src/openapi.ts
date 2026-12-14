@@ -196,6 +196,34 @@ export function openApiSpec(origin: string, version: string) {
                     responses: { "200": { description: "Requested" }, "404": errorResponse },
                 },
             },
+            "/api/admin/devices/{id}/locate": {
+                parameters: [idParam],
+                post: {
+                    summary:
+                        "Locate a clock (read + write key): it shows a pulsing blue locate screen with its id and IP. " +
+                        "Starts with its next check-in; while it is located it checks in every 10 s. Device fields: " +
+                        "locate_until (what the portal wants), locate_s (seconds left as reported by the clock, null = " +
+                        "firmware cannot locate).",
+                    requestBody: {
+                        content: {
+                            "application/json": {
+                                schema: {
+                                    type: "object",
+                                    properties: {
+                                        seconds: { type: "integer", minimum: 0, maximum: 3600, default: 300, description: "0 = off" },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                    responses: {
+                        "200": { description: "Set" },
+                        "400": errorResponse,
+                        "404": errorResponse,
+                        "409": { description: "Firmware without locate" },
+                    },
+                },
+            },
             "/api/admin/config": {
                 put: {
                     summary: "Queue the same change for several clocks (read + write key)",
